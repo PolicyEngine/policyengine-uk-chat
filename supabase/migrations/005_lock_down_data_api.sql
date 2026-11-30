@@ -1,14 +1,14 @@
--- Close the public schema to the Data API's anon and authenticated roles.
+-- Remove object grants to the Data API's anon and authenticated roles in public.
 --
--- Supabase's Data API serves the public schema, and Supabase's default
--- privileges grant both roles access to each new object. This app reads nothing
--- through them: the backend connects as the tables' owner, billing uses the
--- service role, and the frontend uses Supabase for auth only. The service role
--- bypasses row-level security. So does a table's owner, unless the table has FORCE
--- ROW LEVEL SECURITY and the owner lacks BYPASSRLS; this file leaves that setting
+-- Supabase exposes the public schema by default. Legacy default privileges
+-- grant both roles access to new objects there. This app reads nothing through
+-- them: the backend connects directly, billing uses the service role, and the
+-- frontend uses Supabase for auth only. The service role bypasses row-level
+-- security. So does a table's owner, unless the table has FORCE ROW LEVEL
+-- SECURITY and the owner lacks BYPASSRLS; this file leaves that setting
 -- as it finds it. The backend's role must own the tables, inherit their owner's
--- privileges, or have BYPASSRLS. The backend refuses to start otherwise, or when
--- row-level security would hide a table's rows from it.
+-- privileges, or have BYPASSRLS. The backend refuses to start when row-level
+-- security applies to its role on a table in its schema.
 --
 -- This file revokes what PUBLIC, anon and authenticated hold here, including on
 -- the billing tables. The "Users read own" policies in 001_billing.sql
@@ -161,12 +161,14 @@ begin
       end;
     end loop;
 
-    -- 001_billing.sql wrote these two policies for the service role but gave
-    -- them no role, so they admit every role. The service role bypasses
-    -- row-level security and needs neither.
-    if object.relname = 'user_credits' then
+    -- The billing policies admit every role. The service role bypasses row
+    -- security and needs explicit table grants on projects without the legacy
+    -- defaults or where it had access through PUBLIC.
+    if object.relkind in ('r', 'p') and object.relname = 'user_credits' then
+      grant select, insert, update on public.user_credits to service_role;
       drop policy if exists "Service manages credits" on public.user_credits;
-    elsif object.relname = 'token_usage' then
+    elsif object.relkind in ('r', 'p') and object.relname = 'token_usage' then
+      grant select, insert on public.token_usage to service_role;
       drop policy if exists "Service inserts usage" on public.token_usage;
     end if;
 

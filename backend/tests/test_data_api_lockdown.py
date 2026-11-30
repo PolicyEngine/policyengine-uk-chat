@@ -1,6 +1,6 @@
 """Data API access tests against disposable PostgreSQL databases.
 
-The fixture builds a database the way Supabase's setup scripts do. A superuser,
+The fixture builds a database with Supabase's legacy defaults. A superuser,
 standing in for Supabase's administrator, creates the anon, authenticated and
 service_role roles, a stand-in auth schema, and an owner role that isn't a
 superuser. Like Supabase's postgres role, the owner belongs to all three roles
@@ -1085,9 +1085,31 @@ def test_own_row_policies_limit_a_select_grant_added_back(locked_database, owner
     ]
 
 
-def test_service_role_keeps_the_billing_access_the_backend_uses(locked_database):
+@pytest.mark.parametrize("billing_grants", ["legacy", "public", "none"])
+def test_service_role_keeps_the_billing_access_the_backend_uses(
+    exposed_database, billing_grants
+):
     """billing/credits.py and billing/routes.py, through the service role key."""
-    with locked_database.connect() as connection:
+    if billing_grants != "legacy":
+        _run_sql(
+            exposed_database,
+            """
+            REVOKE ALL ON public.user_credits, public.token_usage FROM service_role;
+            REVOKE ALL ON SEQUENCE public.user_credits_id_seq, public.token_usage_id_seq
+              FROM service_role;
+            """,
+        )
+    if billing_grants == "public":
+        _run_sql(
+            exposed_database,
+            """
+            GRANT SELECT, INSERT, UPDATE ON public.user_credits TO PUBLIC;
+            GRANT SELECT, INSERT ON public.token_usage TO PUBLIC;
+            """,
+        )
+    assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
+    assert _data_api_access(exposed_database) == []
+    with exposed_database.connect() as connection:
         with _acting_as(connection, "service_role"):
             credits = connection.execute(
                 text(f"SELECT * FROM public.user_credits WHERE user_id = '{FIRST_USER}'")
@@ -3605,7 +3627,7 @@ def test_startup_check_names_the_tables_row_level_security_hides(
 
         if expected:
             with pytest.raises(
-                DatabaseSchemaError, match="Row-level security would hide rows"
+                DatabaseSchemaError, match="Row-level security applies to the backend"
             ) as raised:
                 verify_database_schema(runtime_engine)
             for table in expected:
@@ -3724,6 +3746,10 @@ def test_preview_schema_stays_outside_the_data_api(monkeypatch, exposed_database
             DataApiExposure("anon", "table", "chat_conversations", owner),
             DataApiExposure("anon", "function", "preview_definer()", owner),
         ]
+        with pytest.raises(DatabaseSchemaError) as raised:
+            verify_database_schema(engine)
+        assert f"Revoke the grants in schema {schema!r}" in str(raised.value)
+        assert LOCKDOWN_MIGRATION not in str(raised.value)
         _run_sql(
             exposed_database,
             f"""

@@ -27,12 +27,15 @@ Temporary databases owned by unit tests may use `create_all` as fixture setup.
 
 ## Data API access
 
-Supabase's Data API serves the `public` schema, and Supabase's default
-privileges grant `anon` and `authenticated` access to each new object. Neither
-role needs application tables: the backend connects as the tables' owner,
-billing uses the service role, and the frontend uses Supabase for auth only.
+Supabase exposes `public` through the Data API by default. Grants on new
+objects depend on the project's Data API settings and the object creator's
+default privileges. Existing objects retain their grants when defaults change.
+See [Supabase's Data API privilege guide](https://supabase.com/docs/guides/api/securing-your-api#default-privileges).
+The backend connects directly, billing uses the service role, and the frontend
+uses Supabase for auth only.
 
-`supabase/migrations/005_lock_down_data_api.sql` closes `public` to both roles.
+`supabase/migrations/005_lock_down_data_api.sql` restricts object grants in
+`public` for both roles.
 Run it in the Supabase SQL editor after `alembic upgrade head`, as the role that
 owns the tables. It changes every object the running role owns, directly or
 through a role it inherits, and skips any other object with a warning that
@@ -106,10 +109,11 @@ itself.
 
 005 also removes the running role's default grants to those three in `public`.
 On `user_credits` and `token_usage` it drops "Service manages credits" and
-"Service inserts usage", two policies that admit every role. The "Users read
-own" policies on both tables stay, so unless another policy admits `anon` or
-`authenticated`, a SELECT grant someone adds back still reaches only the
-signed-in user's rows.
+"Service inserts usage", two policies that admit every role. It grants
+`service_role` the SELECT and INSERT privileges billing uses on both tables,
+plus UPDATE on `user_credits`. The "Users read own" policies on both tables
+stay, so unless another policy admits `anon` or `authenticated`, a SELECT grant
+someone adds back still reaches only the signed-in user's rows.
 
 Rerun 005 after a revision that adds a table or a function. The running role's
 default privileges in `public` give a new table no grant for either role, and
@@ -131,18 +135,20 @@ still has one of them.
 
 `verify_database_schema` refuses to start the backend when any of these holds:
 
-- Row-level security would hide rows from the backend's role. A table has
+- Row-level security applies to the backend's role. A table has
   row-level security and either forces it or belongs to a role whose
   privileges the backend's role doesn't hold, and the backend's role lacks both
   superuser status and BYPASSRLS.
 - The database's Alembic revision differs from the repository head.
 - `anon` or `authenticated` can use the backend's schema and holds any
   privilege on a table, view, materialized view or foreign table in it, or on
-  one of its columns, directly or through PUBLIC.
+  one of its columns, directly, through PUBLIC or through role inheritance.
 - Either role can use that schema and execute a SECURITY DEFINER function or
   procedure in it that belongs to no extension.
 
 The check reads catalogs and the Alembic revision, never application rows.
+If it reports exposure in a preview or another non-`public` schema, correct
+the grants in that schema. 005 operates on objects in `public` only.
 Serving a table through the Data API takes a new Supabase migration with an
 explicit policy and a matching change to that check.
 

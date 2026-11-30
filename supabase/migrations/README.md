@@ -8,9 +8,9 @@ This directory is the migration history for Supabase-specific database objects.
   historical files from before Alembic adoption. Their resulting conversation
   columns and indexes are represented by Alembic revision `0001`; do not use
   these files as the schema authority for a new database.
-- `005_lock_down_data_api.sql` closes the `public` schema to the Data API's
-  `anon` and `authenticated` roles. Run it after `alembic upgrade head`, again
-  if it stops on a lock timeout, and again after a revision that adds a table
+- `005_lock_down_data_api.sql` restricts object grants in `public` for the Data
+  API's `anon` and `authenticated` roles. Run it after `alembic upgrade head`,
+  again if it stops on a lock timeout, and again after a revision that adds a table
   or a function: until the rerun, PUBLIC can call a new function. For each
   grant it keeps, it prints SQL to revoke that grant as its grantor. If the
   grantor lacks its own grant option, the SQL temporarily restores the option

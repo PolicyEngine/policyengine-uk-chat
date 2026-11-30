@@ -24,10 +24,9 @@ LOCKDOWN_MIGRATION = "supabase/migrations/005_lock_down_data_api.sql"
 # Both queries below read catalogs only, so neither reads a table row.
 #
 # A relation counts when anon or authenticated holds any privilege on it or on
-# one of its columns, directly or through PUBLIC. A routine counts when it runs
-# with its owner's privileges (SECURITY DEFINER) and either role can execute
-# it, since it can then reach rows the caller can't. Extension members don't
-# count, since their extension, not this app, defines them.
+# one of its columns, directly, through PUBLIC or through role inheritance.
+# A routine counts when it runs with its owner's privileges (SECURITY DEFINER)
+# and either role can execute it. Extension routines are exempt from this check.
 _DATA_API_EXPOSURE = text(
     """
     SELECT
@@ -84,8 +83,8 @@ _DATA_API_EXPOSURE = text(
 
 # PostgreSQL's check_enable_rls exempts superusers and BYPASSRLS roles from
 # row-level security, and a role with its table owner's privileges unless the
-# table forces row-level security. Any other role reads only the rows a policy
-# admits, and the lockdown leaves no policy for the backend.
+# table forces row-level security. For other roles the backend requires a
+# connection that bypasses row-level security, regardless of existing policies.
 _ROW_SECURITY_GAPS = text(
     """
     SELECT
@@ -166,19 +165,20 @@ def _checked_schema(connection: Connection) -> str | None:
     )
 
 
-def data_api_exposure(bind: Engine | Connection) -> list[DataApiExposure]:
-    """List each object the Supabase Data API's roles could reach.
-
-    PostgreSQL without Supabase's anon and authenticated roles has no such
-    objects, and neither does a schema those roles cannot use.
-    """
+def _inspect_data_api(
+    bind: Engine | Connection,
+) -> tuple[str | None, list[DataApiExposure]]:
     with _connect(bind) as connection:
-        rows = connection.execute(
-            _DATA_API_EXPOSURE, {"schema": _checked_schema(connection)}
-        )
-        return [
+        schema = _checked_schema(connection)
+        rows = connection.execute(_DATA_API_EXPOSURE, {"schema": schema})
+        return schema, [
             DataApiExposure(row.role, row.kind, row.name, row.owner) for row in rows
         ]
+
+
+def data_api_exposure(bind: Engine | Connection) -> list[DataApiExposure]:
+    """List reachable tables, views and non-extension SECURITY DEFINER routines."""
+    return _inspect_data_api(bind)[1]
 
 
 def row_security_gaps(bind: Engine | Connection) -> list[RowSecurityGap]:
@@ -194,8 +194,9 @@ def verify_database_schema(engine: Engine | None = None) -> str | None:
     """Require deployed PostgreSQL to match the repository Alembic revision.
 
     The backend's role must also escape row-level security on every table that
-    has it, and the Supabase Data API must reach nothing in the schema. The
-    checks read catalogs and the Alembic revision, never application rows.
+    has it. Data API roles must lack access to tables, views and non-extension
+    SECURITY DEFINER routines in the schema. The checks read catalogs and the
+    Alembic revision, never application rows.
 
     SQLite is reserved for isolated repository tests, whose fixtures construct
     temporary schemas directly from SQLModel metadata.
@@ -216,9 +217,9 @@ def verify_database_schema(engine: Engine | None = None) -> str | None:
             for gap in gaps
         )
         raise DatabaseSchemaError(
-            "Row-level security would hide rows from the backend's database "
-            f"role in {tables}. Connect as the tables' owner or as a role with "
-            "BYPASSRLS, and don't force row-level security on them."
+            f"Row-level security applies to the backend's database role in {tables}. "
+            "Connect as a role with BYPASSRLS or, for tables without forced row-level "
+            "security, as their owner or a role that inherits the owner's privileges."
         )
 
     expected = expected_schema_revision()
@@ -231,18 +232,19 @@ def verify_database_schema(engine: Engine | None = None) -> str | None:
             "Run `alembic -c alembic.ini upgrade head` before starting the backend."
         )
 
-    exposed = data_api_exposure(database_engine)
+    schema, exposed = _inspect_data_api(database_engine)
     if exposed:
         objects = ", ".join(
             f"{item.role} on {item.kind} {item.name} (owner {item.owner})"
             for item in exposed
         )
-        raise DatabaseSchemaError(
-            f"The Supabase Data API can reach {objects}. Run {LOCKDOWN_MIGRATION} "
-            "as each object's owner before starting the backend; it skips "
-            "objects the running role doesn't own and gives the statement that "
-            "revokes each grant it keeps."
+        remedy = (
+            f"Run {LOCKDOWN_MIGRATION} as each object's owner and resolve the "
+            "grants and memberships it reports before starting the backend."
+            if schema == "public"
+            else f"Revoke the grants in schema {schema!r} before starting the backend."
         )
+        raise DatabaseSchemaError(f"The Supabase Data API can reach {objects}. {remedy}")
 
     logger.info("Database schema revision %s verified", current)
     return current
