@@ -2001,6 +2001,8 @@ def test_temporary_table_option_preserves_existing_column_acl(
             grantor,
             f'GRANT SELECT (c) ON public.existing_columns TO "{downstream}";',
         )
+    if prior_column == "passed-on-private-schema":
+        _run_sql(exposed_database, f'REVOKE USAGE ON SCHEMA public FROM "{grantor}";')
     warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
     assert len(warnings) == 1
     before = _grantee_acl_entries(superuser, grantor)
@@ -2014,6 +2016,7 @@ def test_temporary_table_option_preserves_existing_column_acl(
         assert downstream_before == [
             ("column", "public.existing_columns", "c", grantor, "SELECT", False)
         ]
+
     def role_state(connection):
         return (
             set(connection.scalars(text("SELECT rolname FROM pg_roles"))),
@@ -2076,9 +2079,18 @@ def test_grouped_remedies_revoke_dependents_before_the_grantor_transaction(
     _assert_lockdown_closed(exposed_database)
 
 
-@pytest.mark.parametrize("recovery", ["direct", "temporary", "temporary-owner-without-usage"])
+@pytest.mark.parametrize(
+    ("recovery", "renewed_usage"),
+    [
+        ("direct", False),
+        ("temporary", False),
+        ("temporary-owner-without-usage", False),
+        ("direct", True),
+        ("temporary", True),
+    ],
+)
 def test_recovery_restores_schema_acl_when_grantor_has_lost_usage(
-    exposed_database, superuser, server_roles, owner, recovery
+    exposed_database, superuser, server_roles, owner, recovery, renewed_usage
 ):
     grantor = server_roles("grantor", f'NOSUPERUSER INHERIT IN ROLE "{owner}"')
     operator = server_roles(
@@ -2124,12 +2136,16 @@ def test_recovery_restores_schema_acl_when_grantor_has_lost_usage(
     )
     usage = text("SELECT has_schema_privilege(:role, 'public', 'USAGE')")
     with superuser.connect() as connection:
-        before_schema_acl = connection.scalar(schema_acl)
         assert not connection.scalar(usage, {"role": grantor})
         if migration_runner is superuser:
             assert not connection.scalar(usage, {"role": owner})
 
     (warning,) = _warnings(_run_sql(migration_runner, LOCKDOWN.read_text()))
+    if renewed_usage:
+        _run_sql(exposed_database, f'GRANT USAGE ON SCHEMA public TO "{grantor}"')
+    with superuser.connect() as connection:
+        before_schema_acl = connection.scalar(schema_acl)
+        assert connection.scalar(usage, {"role": grantor}) == renewed_usage
     grant = Grant("public.lost_schema_usage", None, "anon", grantor, "SELECT")
     assert grant in _data_api_grants(superuser)
     before_grantor_acl = _grantee_acl_entries(superuser, grantor)
@@ -2140,6 +2156,34 @@ def test_recovery_restores_schema_acl_when_grantor_has_lost_usage(
     with superuser.connect() as connection:
         assert connection.scalar(schema_acl) == before_schema_acl
     _assert_lockdown_closed(migration_runner)
+
+
+def test_lockdown_reports_grants_from_promoted_superuser_for_manual_recovery(
+    exposed_database, superuser, server_roles
+):
+    grantor = server_roles("grantor", "NOSUPERUSER")
+    _run_sql(
+        exposed_database,
+        f'CREATE TABLE public.historical_grant (id int); '
+        f'GRANT SELECT ON public.historical_grant TO "{grantor}" WITH GRANT OPTION;',
+    )
+    _run_as_session_role(
+        superuser, grantor, "GRANT SELECT ON public.historical_grant TO anon;"
+    )
+    _run_sql(superuser, f'ALTER ROLE "{grantor}" SUPERUSER;')
+
+    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert f"{grantor} granted anon SELECT on public.historical_grant" in warning
+    assert "Resolve this historical grant during role maintenance" in warning
+    assert "; revoke it with: " not in warning
+    with pytest.raises(DatabaseSchemaError, match="anon on table historical_grant"):
+        verify_database_schema(exposed_database)
+
+    # A database administrator resolves the role change separately and reruns 005.
+    _run_sql(superuser, f'ALTER ROLE "{grantor}" NOSUPERUSER;')
+    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert _warnings(_run_sql(superuser, _statement(warning))) == []
+    _assert_lockdown_closed(exposed_database)
 
 
 def test_kept_grant_transaction_rolls_back_if_another_grant_depends_on_its_option(

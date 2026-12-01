@@ -52,8 +52,11 @@ REVOKE acts as the object's owner. When several roles qualify, PostgreSQL
 doesn't specify which one it picks, and its REVOKE reference recommends
 `SET ROLE` to choose. A grant with any other grantor stays. 005 warns about
 each grant that still reaches PUBLIC, `anon` or `authenticated`, names its
-grantor, and gives SQL to revoke it as that role. If the grantor still holds
-the necessary grant option in its own name, the warning gives:
+grantor, and usually gives SQL to revoke it as that role. If a grantor other
+than the object owner has since become a superuser, PostgreSQL attributes its
+revokes to the object owner. 005 names the historical grant for manual recovery
+during planned role maintenance. If an ordinary grantor still holds the
+necessary grant option in its own name, the warning gives:
 
 ```sql
 set role <grantor>; revoke <privileges> on <object> from <grantee>; reset role;
@@ -76,8 +79,8 @@ orders downstream grantors before the grantor whose option they used.
 
 Run the SQL in the order 005 prints it, from a session that can `SET ROLE` to
 each named role. If an object owner or grantor has lost `USAGE` on `public`,
-the recovery transaction grants it as the schema owner for the duration of
-the revoke and restores the schema ACL before commit. When a pre-existing
+the recovery transaction rechecks access as it runs. It supplies any missing
+privilege as the schema owner and revokes only the `USAGE` it added. When a pre-existing
 column option has downstream grants, the recovery transaction creates a
 NOLOGIN role to supply a second column option
 during the restore. The warning asks for a session with `CREATEROLE` for that

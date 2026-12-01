@@ -11,8 +11,9 @@ This directory is the migration history for Supabase-specific database objects.
 - `005_lock_down_data_api.sql` restricts object grants in `public` for the Data
   API's `anon` and `authenticated` roles. Run it after `alembic upgrade head`,
   again if it stops on a lock timeout, and again after a revision that adds a table
-  or a function: until the rerun, PUBLIC can call a new function. For each
-  grant it keeps, it prints SQL to revoke that grant as its grantor. If the
+  or a function: until the rerun, PUBLIC can call a new function. It prints
+  SQL to revoke retained grants and identifies historical grants from promoted
+  non-owner superusers for manual recovery. If an ordinary
   grantor lacks its own grant option, the SQL temporarily restores the option
   and restores the prior ACL in one transaction per grantor and object. A
   dependent grant outside that transaction can block restoration with 2BP01,
