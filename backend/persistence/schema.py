@@ -15,11 +15,25 @@ from sqlalchemy.engine import Connection, Engine
 
 from conversations.models import get_engine
 from persistence.database_namespace import configured_database_schema
+from persistence.migration_adoption import MANAGED_TABLES
 
 logger = logging.getLogger(__name__)
 
 ALEMBIC_CONFIG_PATH = Path(__file__).resolve().parents[1] / "alembic.ini"
 LOCKDOWN_MIGRATION = "supabase/migrations/005_lock_down_data_api.sql"
+_STARTUP_TABLES = sorted(MANAGED_TABLES | {"alembic_version"})
+
+_RESOLVED_SCHEMAS = text(
+    """
+    SELECT DISTINCT n.nspname::text
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE c.relname::text = ANY(:tables)
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND pg_table_is_visible(c.oid)
+    ORDER BY 1
+    """
+)
 
 # Both queries below read catalogs only, so neither reads a table row.
 #
@@ -38,11 +52,12 @@ _DATA_API_EXPOSURE = text(
         ELSE 'table'
       END AS kind,
       c.relname::text AS name,
-      pg_get_userbyid(c.relowner)::text AS owner
+      pg_get_userbyid(c.relowner)::text AS owner,
+      n.nspname::text AS schema
     FROM pg_class AS c
     JOIN pg_namespace AS n ON n.oid = c.relnamespace
     JOIN pg_roles AS r ON r.rolname IN ('anon', 'authenticated')
-    WHERE n.nspname = :schema
+    WHERE n.nspname = ANY(:schemas)
       AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
       AND has_schema_privilege(r.oid, n.oid, 'USAGE')
       AND (
@@ -62,11 +77,12 @@ _DATA_API_EXPOSURE = text(
       r.rolname::text,
       CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END,
       p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')',
-      pg_get_userbyid(p.proowner)::text
+      pg_get_userbyid(p.proowner)::text,
+      n.nspname::text
     FROM pg_proc AS p
     JOIN pg_namespace AS n ON n.oid = p.pronamespace
     JOIN pg_roles AS r ON r.rolname IN ('anon', 'authenticated')
-    WHERE n.nspname = :schema
+    WHERE n.nspname = ANY(:schemas)
       AND p.prosecdef
       AND has_schema_privilege(r.oid, n.oid, 'USAGE')
       AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
@@ -77,7 +93,7 @@ _DATA_API_EXPOSURE = text(
           AND d.objid = p.oid
           AND d.deptype = 'e'
       )
-    ORDER BY role, name
+    ORDER BY schema, role, name
     """
 )
 
@@ -93,7 +109,7 @@ _ROW_SECURITY_GAPS = text(
       c.relforcerowsecurity AS forced
     FROM pg_class AS c
     JOIN pg_namespace AS n ON n.oid = c.relnamespace
-    WHERE n.nspname = :schema
+    WHERE n.nspname = ANY(:schemas)
       AND c.relkind IN ('r', 'p')
       AND c.relrowsecurity
       AND NOT (
@@ -159,33 +175,40 @@ def _connect(bind: Engine | Connection) -> AbstractContextManager[Connection]:
     return bind.connect()
 
 
-def _checked_schema(connection: Connection) -> str | None:
-    return configured_database_schema() or connection.scalar(
-        text("SELECT current_schema()")
-    )
+def _checked_schemas(connection: Connection) -> list[str]:
+    configured = configured_database_schema()
+    if configured is not None:
+        return [configured]
+    # An empty schema ahead of an application's table in search_path does
+    # not shadow that table. Resolve each unqualified name as PostgreSQL does.
+    return list(connection.scalars(_RESOLVED_SCHEMAS, {"tables": _STARTUP_TABLES}))
 
 
 def _inspect_data_api(
     bind: Engine | Connection,
-) -> tuple[str | None, list[DataApiExposure]]:
+) -> dict[str, list[DataApiExposure]]:
     with _connect(bind) as connection:
-        schema = _checked_schema(connection)
-        rows = connection.execute(_DATA_API_EXPOSURE, {"schema": schema})
-        return schema, [
-            DataApiExposure(row.role, row.kind, row.name, row.owner) for row in rows
-        ]
+        rows = connection.execute(
+            _DATA_API_EXPOSURE, {"schemas": _checked_schemas(connection)}
+        )
+        exposures: dict[str, list[DataApiExposure]] = {}
+        for row in rows:
+            exposures.setdefault(row.schema, []).append(
+                DataApiExposure(row.role, row.kind, row.name, row.owner)
+            )
+        return exposures
 
 
 def data_api_exposure(bind: Engine | Connection) -> list[DataApiExposure]:
     """List reachable tables, views and non-extension SECURITY DEFINER routines."""
-    return _inspect_data_api(bind)[1]
+    return [item for items in _inspect_data_api(bind).values() for item in items]
 
 
 def row_security_gaps(bind: Engine | Connection) -> list[RowSecurityGap]:
     """List tables whose row-level security applies to the connected role."""
     with _connect(bind) as connection:
         rows = connection.execute(
-            _ROW_SECURITY_GAPS, {"schema": _checked_schema(connection)}
+            _ROW_SECURITY_GAPS, {"schemas": _checked_schemas(connection)}
         )
         return [RowSecurityGap(row.name, row.owner, row.forced) for row in rows]
 
@@ -232,8 +255,8 @@ def verify_database_schema(engine: Engine | None = None) -> str | None:
             "Run `alembic -c alembic.ini upgrade head` before starting the backend."
         )
 
-    schema, exposed = _inspect_data_api(database_engine)
-    if exposed:
+    messages: list[str] = []
+    for schema, exposed in _inspect_data_api(database_engine).items():
         objects = ", ".join(
             f"{item.role} on {item.kind} {item.name} (owner {item.owner})"
             for item in exposed
@@ -244,7 +267,9 @@ def verify_database_schema(engine: Engine | None = None) -> str | None:
             if schema == "public"
             else f"Revoke the grants in schema {schema!r} before starting the backend."
         )
-        raise DatabaseSchemaError(f"The Supabase Data API can reach {objects}. {remedy}")
+        messages.append(f"The Supabase Data API can reach {objects}. {remedy}")
+    if messages:
+        raise DatabaseSchemaError(" ".join(messages))
 
     logger.info("Database schema revision %s verified", current)
     return current

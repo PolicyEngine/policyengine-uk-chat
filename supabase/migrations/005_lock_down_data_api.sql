@@ -106,7 +106,23 @@ declare
   remedy text;
   restore text;
   restore_columns text;
+  relay_columns text;
+  relay_role text;
+  relay_usage text;
+  public_schema record;
 begin
+  select not exists (
+      select from aclexplode(n.nspacl) as x
+      where x.grantee = 0 and x.privilege_type = 'USAGE'
+    ) as relay_needs_usage,
+    (case when n.nspowner = to_regrole('pg_database_owner')
+      then (select datdba from pg_database where datname = current_database())
+      else n.nspowner
+    end)::regrole as owner
+  into public_schema
+  from pg_namespace as n
+  where n.nspname = 'public';
+
   for object in
     select *
     from (
@@ -126,8 +142,15 @@ begin
       union all
       select
         p.oid,
-        p.oid::regprocedure::text,
-        'routine',
+        -- Procedure lookup without parameter modes can match an overload's
+        -- full signature, including OUT arguments. FUNCTION lookup uses only
+        -- input types and also accepts aggregates.
+        case when p.prokind = 'p'
+          then format('%I.%I(%s)', n.nspname, p.proname,
+            pg_get_function_identity_arguments(p.oid))
+          else p.oid::regprocedure::text
+        end,
+        case when p.prokind = 'p' then 'procedure' else 'function' end,
         null,
         null,
         null,
@@ -137,7 +160,7 @@ begin
       join pg_namespace as n on n.oid = p.pronamespace
       where n.nspname = 'public'
     ) as objects
-    order by keyword = 'routine', relname, oid
+    order by relkind is null, relname, oid
   loop
     if not object.can_alter then
       raise warning 'skipped % (owner %): the running role does not own it',
@@ -179,20 +202,20 @@ begin
           x.privilege_type, x.is_grantable
         from pg_class as c
         cross join lateral aclexplode(c.relacl) as x
-        where object.keyword <> 'routine'
+        where object.relkind is not null
           and c.oid = object.oid
         union all
         select a.attname, x.grantor, x.grantee, x.privilege_type, x.is_grantable
         from pg_attribute as a
         cross join lateral aclexplode(a.attacl) as x
-        where object.keyword <> 'routine'
+        where object.relkind is not null
           and a.attrelid = object.oid
           and not a.attisdropped
         union all
         select null, x.grantor, x.grantee, x.privilege_type, x.is_grantable
         from pg_proc as p
         cross join lateral aclexplode(p.proacl) as x
-        where object.keyword = 'routine'
+        where object.relkind is null
           and p.oid = object.oid
       ), needed as (
         select
@@ -285,9 +308,10 @@ begin
           kept.grantor, kept.privileges, object.keyword, object.name, kept.grantee;
       elsif not kept.grantor_oid = any(warned_grantors) then
         warned_grantors := array_append(warned_grantors, kept.grantor_oid);
-        remedy := format('begin; set role %s;', object.owner);
+        remedy := '';
         restore := '';
         restore_columns := '';
+        relay_columns := null;
         for needed_option in
           select distinct
             p.entry->>'privilege' as privilege,
@@ -308,7 +332,16 @@ begin
           -- The unadorned privilege name matches only a table-level option,
           -- since a column option's printed privilege includes its column.
           for prior_column in
-            select a.attname, x.privilege_type, x.is_grantable
+            select a.attname, x.privilege_type, x.is_grantable,
+              x.is_grantable and exists (
+                select from aclexplode(a.attacl) as downstream
+                where downstream.grantor = kept.grantor_oid
+                  and downstream.privilege_type = x.privilege_type
+                  and downstream.grantee <> 0
+                  and downstream.grantee not in (
+                    select oid from pg_roles where rolname in ('anon', 'authenticated')
+                  )
+              ) as has_dependents
             from pg_attribute as a
             cross join lateral aclexplode(a.attacl) as x
             where object.keyword = 'table'
@@ -322,8 +355,35 @@ begin
             restore_columns := restore_columns || format(' grant %s (%I) on table %s to %s%s;',
               prior_column.privilege_type, prior_column.attname, object.name, kept.grantor,
               case when prior_column.is_grantable then ' with grant option' else '' end);
+            if prior_column.has_dependents then
+              relay_columns := concat_ws(', ', relay_columns,
+                format('%s (%I)', prior_column.privilege_type, prior_column.attname));
+            end if;
           end loop;
         end loop;
+        if relay_columns is null then
+          remedy := format('begin; set role %s;', object.owner) || remedy;
+        else
+          -- Preserve the column grant option through the table-level REVOKE
+          -- with a second grantor. An option from the same owner would also
+          -- be revoked. Create and remove the NOLOGIN role in this transaction.
+          relay_role := format('uk_chat_acl_relay_%s_%s', object.oid, kept.grantor_oid);
+          relay_usage := '';
+          if public_schema.relay_needs_usage then
+            relay_usage := format(
+              ' set role %s; grant usage on schema public to %I; reset role;',
+              public_schema.owner, relay_role
+            );
+          end if;
+          remedy := format(
+            'begin; reset role; create role %1$I nologin noinherit; grant %1$I to session_user;'
+            '%6$s'
+            ' set role %2$s; grant %3$s on table %4$s to %1$I with grant option;'
+            ' reset role; set role %1$I; grant %3$s on table %4$s to %5$s with grant option;'
+            ' reset role; set role %2$s;',
+            relay_role, object.owner, relay_columns, object.name, kept.grantor, relay_usage
+          ) || remedy;
+        end if;
         remedy := remedy || format(' reset role; set role %s;', kept.grantor);
         -- Every kept grant by this grantor belongs in the same transaction.
         -- Restoring an option between sibling grants could fail with 2BP01.
@@ -337,10 +397,32 @@ begin
           remedy := remedy || format(' revoke %s on %s %s from %s;',
             kept_grant.privileges, object.keyword, object.name, kept_grant.grantee);
         end loop;
-        remedy := remedy || format(' reset role; set role %s;%s%s reset role; commit;',
+        remedy := remedy || format(' reset role; set role %s;%s%s',
           object.owner, restore, restore_columns);
-        raise warning '% made grants to PUBLIC, anon or authenticated on %, and this run kept them. This transaction temporarily supplies its missing grant options; if other grants on the object depend on an option, restoring its prior privileges fails with 2BP01 and PostgreSQL rolls the whole transaction back, so nothing changes; revoke it with: %',
-          kept.grantor, object.name, remedy;
+        if relay_columns is not null then
+          relay_usage := '';
+          if public_schema.relay_needs_usage then
+            relay_usage := format(
+              ' reset role; set role %s; revoke usage on schema public from %I;',
+              public_schema.owner, relay_role
+            );
+          end if;
+          remedy := remedy || format(
+            ' reset role; set role %1$I; revoke %3$s on table %4$s from %5$s;'
+            ' reset role; set role %2$s; revoke %3$s on table %4$s from %1$I;'
+            '%6$s'
+            ' reset role; drop role %1$I; commit;',
+            relay_role, object.owner, relay_columns, object.name, kept.grantor, relay_usage
+          );
+        else
+          remedy := remedy || ' reset role; commit;';
+        end if;
+        raise warning '% made grants to PUBLIC, anon or authenticated on %, and this run kept them. This transaction temporarily supplies its missing grant options; if other grants on the object depend on an option, restoring its prior privileges fails with 2BP01 and PostgreSQL rolls the whole transaction back, so nothing changes%; revoke it with: %',
+          kept.grantor, object.name,
+          case when relay_columns is null then '' else
+            '. Run it from a session with CREATEROLE to preserve existing downstream column grants with a temporary NOLOGIN role'
+          end,
+          remedy;
       end if;
     end loop;
   end loop;

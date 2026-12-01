@@ -71,10 +71,16 @@ reinstates the owner's prior column grants and their grant options. Recovery
 orders downstream grantors before the grantor whose option they used.
 
 Run the SQL in the order 005 prints it, from a session that can `SET ROLE` to
-each named role. If the grantor made another grant that depends on a temporary
-option, the restore fails with SQLSTATE 2BP01 and PostgreSQL rolls back the
-whole transaction. The startup check below reports any table, view or
-SECURITY DEFINER routine the remaining grants leave open.
+each named role. When a pre-existing column option has downstream grants, the
+recovery transaction creates a NOLOGIN role to supply a second column option
+during the restore. The warning asks for a session with `CREATEROLE` for that
+case. If `PUBLIC` lacks `USAGE` on the schema, the session also needs to
+`SET ROLE` to the schema owner to grant the temporary role access. The
+transaction drops the role after restoring the column grants.
+If a downstream grant still depends on a temporary option, the restore fails
+with SQLSTATE 2BP01 and PostgreSQL rolls back the whole transaction. The startup
+check below reports any table, view or SECURITY DEFINER routine the remaining
+grants leave open.
 
 Without CASCADE, PostgreSQL refuses to revoke a privilege from a role that has
 granted it on through its grant option. When `anon` or `authenticated` has done
@@ -149,6 +155,9 @@ still has one of them.
 The check reads catalogs and the Alembic revision, never application rows.
 If it reports exposure in a preview or another non-`public` schema, correct
 the grants in that schema. 005 operates on objects in `public` only.
+With no explicit `DATABASE_SCHEMA`, startup checks the schemas containing the
+application tables and Alembic version table resolved by the connection's search
+path.
 Serving a table through the Data API takes a new Supabase migration with an
 explicit policy and a matching change to that check.
 

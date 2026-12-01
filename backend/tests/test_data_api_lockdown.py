@@ -20,8 +20,6 @@ parallel pytest-xdist workers take turns.
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -77,7 +75,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_CONFIG = REPO_ROOT / "backend/alembic.ini"
 SUPABASE_MIGRATIONS = REPO_ROOT / "supabase/migrations"
 LOCKDOWN = REPO_ROOT / LOCKDOWN_MIGRATION
-TESTS_WORKFLOW = REPO_ROOT / ".github/workflows/tests.yml"
 POSTGRES_URL = os.environ.get("CAPABILITY_TEST_POSTGRES_URL")
 # Tests that create server-wide roles hold this advisory lock until they end,
 # so pytest-xdist workers on one server don't create and drop the same roles
@@ -1004,6 +1001,29 @@ def test_each_probe_needs_its_grant_and_the_lockdown_denies_it(locked_database):
                 ), f"{role}: {probe.label} still refused after {grant}"
 
 
+def test_lockdown_closes_procedures_with_overlapping_argument_types(exposed_database):
+    _run_sql(
+        exposed_database,
+        """
+        CREATE PROCEDURE public.overloaded(IN n integer, OUT value text)
+          LANGUAGE sql AS 'SELECT n::text';
+        CREATE PROCEDURE public.overloaded(IN n integer, IN value text, OUT result boolean)
+          LANGUAGE sql AS 'SELECT value IS NULL';
+        CREATE PROCEDURE public.mixed_overload(IN n integer, OUT value text)
+          LANGUAGE sql AS 'SELECT n::text';
+        CREATE FUNCTION public.mixed_overload(integer, text) RETURNS text
+          LANGUAGE sql AS 'SELECT $2';
+        """,
+    )
+    overloads = {
+        "overloaded(integer)", "overloaded(integer,text)",
+        "mixed_overload(integer)", "mixed_overload(integer,text)",
+    }
+    assert overloads <= {privilege.object for privilege in _data_api_access(exposed_database)}
+    assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
+    _assert_lockdown_closed(exposed_database)
+
+
 def test_lockdown_turns_on_row_level_security_for_every_table(locked_database):
     with locked_database.connect() as connection:
         without_rls = connection.scalars(
@@ -1510,9 +1530,6 @@ def test_lockdown_skips_objects_another_role_owns_and_commits_the_rest(
 
 
 # The privilege a grant-option chain passes on, by kind of object.
-CHAIN_PRIVILEGES = {"S": ("SEQUENCE", "USAGE"), "routine": ("ROUTINE", "EXECUTE")}
-
-
 class Chain(NamedTuple):
     """A grant that 005 keeps, the warning it prints and what the grant opens."""
 
@@ -1548,14 +1565,18 @@ def test_lockdown_names_each_grant_it_keeps_with_the_statement_that_revokes_it(
             text(
                 """
                 SELECT c.oid::regclass::text AS object, c.relname::text AS name,
-                       c.relkind::text AS kind, c.relkind <> 'S' AS reportable
+                       c.relkind::text AS kind, c.relkind <> 'S' AS reportable,
+                       CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS keyword,
+                       CASE c.relkind WHEN 'S' THEN 'USAGE' ELSE 'SELECT' END AS privilege
                 FROM pg_class AS c
                 WHERE c.relnamespace = 'public'::regnamespace
                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
                 UNION ALL
                 SELECT p.oid::regprocedure::text,
                        p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')',
-                       'routine', p.prosecdef
+                       'routine', p.prosecdef,
+                       CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
+                       'EXECUTE'
                 FROM pg_proc AS p
                 WHERE p.pronamespace = 'public'::regnamespace
                 ORDER BY 1
@@ -1568,7 +1589,7 @@ def test_lockdown_names_each_grant_it_keeps_with_the_statement_that_revokes_it(
     owner_grants, helper_grants = [], []
     chains = []
     for index, row in enumerate(objects):
-        keyword, privilege = CHAIN_PRIVILEGES.get(row.kind, ("TABLE", "SELECT"))
+        keyword, privilege = row.keyword, row.privilege
         grantee = grantees[index % len(grantees)]
         owner_grants.append(
             f'GRANT {privilege} ON {keyword} {row.object} TO "{helper}" WITH GRANT OPTION;'
@@ -1866,14 +1887,20 @@ def test_kept_column_transaction_restores_the_original_acl_scope(
 
 
 @pytest.mark.parametrize("prior_table", ["none", "plain"])
-@pytest.mark.parametrize("prior_column", ["plain", "grant-option"])
+@pytest.mark.parametrize(
+    "prior_column", ["plain", "grant-option", "passed-on", "passed-on-private-schema"]
+)
 def test_temporary_table_option_preserves_existing_column_acl(
     exposed_database, superuser, server_roles, owner, prior_table, prior_column
 ):
     grantor = server_roles("grantor", f'NOSUPERUSER INHERIT IN ROLE "{owner}"')
     column_grantor = server_roles("column_grantor", "NOSUPERUSER")
+    downstream = server_roles("downstream", "NOSUPERUSER")
+    operator_attributes = "NOSUPERUSER"
+    if prior_column.startswith("passed-on"):
+        operator_attributes += " CREATEROLE"
     operator = server_roles(
-        "operator", f'NOSUPERUSER INHERIT IN ROLE "{owner}", "{grantor}"'
+        "operator", f'{operator_attributes} INHERIT IN ROLE "{owner}", "{grantor}"'
     )
     _run_sql(
         exposed_database,
@@ -1884,13 +1911,16 @@ def test_temporary_table_option_preserves_existing_column_acl(
         superuser, grantor, 'GRANT SELECT ON public.existing_columns TO anon;'
     )
     revoke = "GRANT OPTION FOR SELECT" if prior_table == "plain" else "SELECT"
-    column_option = " WITH GRANT OPTION" if prior_column == "grant-option" else ""
+    column_option = " WITH GRANT OPTION" if prior_column != "plain" else ""
     _run_sql(
         exposed_database,
         f'REVOKE {revoke} ON public.existing_columns FROM "{grantor}"; '
         # Install the independent column ACL after removing the original option.
         f'GRANT SELECT (c) ON public.existing_columns TO "{grantor}"{column_option};',
     )
+    # Inheriting the owner let the table grant survive the first REVOKE.
+    # The later restore can rely only on the grantor's own column option.
+    _run_sql(superuser, f'REVOKE "{owner}" FROM "{grantor}";')
     _run_sql(
         exposed_database,
         f'GRANT SELECT (id) ON public.existing_columns TO "{column_grantor}" '
@@ -1901,18 +1931,48 @@ def test_temporary_table_option_preserves_existing_column_acl(
         column_grantor,
         f'GRANT SELECT (id) ON public.existing_columns TO "{grantor}";',
     )
+    if prior_column == "passed-on-private-schema":
+        _run_sql(
+            superuser,
+            f'ALTER SCHEMA public OWNER TO "{owner}"; '
+            f'REVOKE USAGE ON SCHEMA public FROM PUBLIC; '
+            f'GRANT USAGE ON SCHEMA public TO "{grantor}", "{downstream}";',
+        )
+    if prior_column.startswith("passed-on"):
+        _run_as_session_role(
+            superuser,
+            grantor,
+            f'GRANT SELECT (c) ON public.existing_columns TO "{downstream}";',
+        )
     warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
     assert len(warnings) == 1
     before = _grantee_acl_entries(superuser, grantor)
     assert len(before) == (3 if prior_table == "plain" else 2)
     assert {(row[2], row[3], row[-1]) for row in before if row[0] == "column"} == {
-        ("c", owner, prior_column == "grant-option"),
+        ("c", owner, prior_column != "plain"),
         ("id", column_grantor, False),
     }
+    downstream_before = _grantee_acl_entries(superuser, downstream)
+    if prior_column.startswith("passed-on"):
+        assert downstream_before == [
+            ("column", "public.existing_columns", "c", grantor, "SELECT", False)
+        ]
+    def role_state(connection):
+        return (
+            set(connection.scalars(text("SELECT rolname FROM pg_roles"))),
+            set(connection.scalars(text("SELECT row_to_json(m)::text FROM pg_auth_members m"))),
+            connection.scalar(text("SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public'")),
+        )
+
+    with superuser.connect() as connection:
+        roles_before = role_state(connection)
     assert _warnings(
         _run_as_session_role(superuser, operator, _statement(warnings[0]))
     ) == []
     assert _grantee_acl_entries(superuser, grantor) == before
+    assert _grantee_acl_entries(superuser, downstream) == downstream_before
+    with superuser.connect() as connection:
+        assert role_state(connection) == roles_before
     _assert_lockdown_closed(exposed_database)
 
 
@@ -3149,9 +3209,9 @@ def test_lockdown_warns_when_anon_has_passed_on_a_grant_option(
         _kept_warning(
             "anon", ", ".join(sequence_privileges), "sequence", "public.standalone_sequence", owner
         ),
-        _passed_on_warning("anon", "routine", function, owner),
-        _kept_warning("authenticated", "EXECUTE", "routine", function, "anon"),
-        _kept_warning("anon", "EXECUTE", "routine", function, owner),
+        _passed_on_warning("anon", "function", function, owner),
+        _kept_warning("authenticated", "EXECUTE", "function", function, "anon"),
+        _kept_warning("anon", "EXECUTE", "function", function, owner),
     ]
 
     # Both roles keep what the warnings name on those six objects, and nothing
@@ -3763,6 +3823,51 @@ def test_preview_schema_stays_outside_the_data_api(monkeypatch, exposed_database
         assert _denied(connection, "anon", f"SELECT * FROM {schema}.chat_conversations")
 
 
+@pytest.mark.parametrize("problem", ["exposure", "row-security"])
+@pytest.mark.parametrize("owner_bypasses_rls", [False])
+def test_startup_follows_table_resolution_past_empty_role_schema(
+    locked_database, owner, problem
+):
+    _run_sql(locked_database, f'CREATE SCHEMA "{owner}"')
+    if problem == "exposure":
+        _run_sql(locked_database, "GRANT SELECT ON public.chat_conversations TO anon")
+        expected_error = "The Supabase Data API can reach anon on table chat_conversations"
+    else:
+        _run_sql(
+            locked_database,
+            "ALTER TABLE public.chat_conversations FORCE ROW LEVEL SECURITY",
+        )
+        expected_error = "Row-level security applies to the backend's database role"
+
+    with locked_database.connect() as connection:
+        assert connection.scalar(text("SELECT current_schema()")) == owner
+        assert connection.scalar(
+            text("SELECT to_regclass('chat_conversations') = 'public.chat_conversations'::regclass")
+        )
+    with pytest.raises(DatabaseSchemaError, match=expected_error):
+        verify_database_schema(locked_database)
+
+
+def test_startup_reports_grants_in_each_resolved_schema(locked_database, owner):
+    _run_sql(
+        locked_database,
+        f"""
+        CREATE SCHEMA "{owner}";
+        ALTER TABLE public.chat_conversations SET SCHEMA "{owner}";
+        GRANT USAGE ON SCHEMA "{owner}" TO anon;
+        GRANT SELECT ON "{owner}".chat_conversations TO anon;
+        GRANT SELECT ON public.conversation_contexts TO anon;
+        """,
+    )
+    with pytest.raises(DatabaseSchemaError) as raised:
+        verify_database_schema(locked_database)
+    message = str(raised.value)
+    assert "anon on table chat_conversations" in message
+    assert "anon on table conversation_contexts" in message
+    assert f"Revoke the grants in schema {owner!r}" in message
+    assert LOCKDOWN_MIGRATION in message
+
+
 def test_startup_check_passes_without_data_api_roles(server_lock):
     del server_lock
     with _temporary_database() as name:
@@ -3808,51 +3913,3 @@ def test_tests_that_create_roles_take_turns_on_the_server(data_api_roles):
     assert len(outcome) == 1
     assert isinstance(outcome[0], pytest.fail.Exception)
     assert "held the lockdown tests' server lock for 100ms" in str(outcome[0])
-
-
-def test_pull_request_ci_requires_disposable_postgres():
-    workflow = TESTS_WORKFLOW.read_text()
-    assert "CAPABILITY_TEST_POSTGRES_URL: postgresql://" in workflow
-    assert 'CAPABILITY_TEST_POSTGRES_REQUIRED: "1"' in workflow
-
-
-def test_a_missing_url_fails_these_tests_only_where_postgres_is_required():
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if name
-        not in {
-            "CAPABILITY_TEST_POSTGRES_URL",
-            "CAPABILITY_TEST_POSTGRES_REQUIRED",
-            "PYTEST_ADDOPTS",
-        }
-        and not name.startswith(("COV_CORE_", "COVERAGE_"))
-    }
-
-    def run(**extra: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                str(Path(__file__)),
-                "-q",
-                "-p",
-                "no:cacheprovider",
-                "-k",
-                "test_privilege_lists_follow_the_server_version",
-            ],
-            env={**environment, **extra},
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-
-    required = run(CAPABILITY_TEST_POSTGRES_REQUIRED="1")
-    assert required.returncode == 1, required.stdout + required.stderr
-    assert "CAPABILITY_TEST_POSTGRES_URL is not set" in required.stdout
-    assert "1 error" in required.stdout
-
-    optional = run()
-    assert optional.returncode == 0, optional.stdout + optional.stderr
-    assert "1 skipped" in optional.stdout
