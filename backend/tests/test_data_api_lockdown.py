@@ -500,28 +500,35 @@ def _assert_lockdown_closed(engine: Engine) -> None:
 
 def _kept_warning(grantee: str, privileges: str, keyword: str, target: str, grantor: str) -> str:
     """What 005 prints for a grant it keeps, with the statement that revokes it."""
+    statement = (
+        f"set role {grantor}; revoke {privileges} on {keyword} "
+        f"{target} from {grantee}; reset role;"
+    )
+    if keyword in {"function", "procedure"}:
+        statement = f"begin; set local search_path = pg_catalog, pg_temp; {statement} commit;"
     return (
         f"WARNING:  {grantor} granted {grantee} {privileges} on {target}, and this run "
-        f"kept it; revoke it with: set role {grantor}; revoke {privileges} on {keyword} "
-        f"{target} from {grantee}; reset role;"
+        f"kept it; revoke it with: {statement}"
     )
 
 
 def _passed_on_warning(role: str, keyword: str, target: str, runner: str) -> str:
     """What 005 prints when a role has passed on a grant option on an object."""
+    statement = f"set role {runner}; revoke all on {keyword} {target} from {role} cascade; reset role;"
+    if keyword in {"function", "procedure"}:
+        statement = f"begin; set local search_path = pg_catalog, pg_temp; {statement} commit;"
     return (
         f"WARNING:  {role} has passed on a grant option on {target}, so this run "
         f"revoked nothing from {role} there; this statement also revokes every grant "
-        f"that depends on that option: set role {runner}; revoke all on {keyword} "
-        f"{target} from {role} cascade; reset role;"
+        f"that depends on that option: {statement}"
     )
 
 
 @contextmanager
 def _qualified(bind: Engine) -> Iterator[Connection]:
-    """Connect with an empty search path, so names carry their schema, as in 005."""
+    """Use 005's search path so application names carry their schema."""
     with bind.connect() as connection:
-        connection.execute(text("SET LOCAL search_path = ''"))
+        connection.execute(text("SET LOCAL search_path = pg_catalog, pg_temp"))
         yield connection
 
 
@@ -1022,6 +1029,56 @@ def test_lockdown_closes_procedures_with_overlapping_argument_types(exposed_data
     assert overloads <= {privilege.object for privilege in _data_api_access(exposed_database)}
     assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
     _assert_lockdown_closed(exposed_database)
+
+
+@pytest.mark.parametrize("recovery", ["direct", "temporary", "cascade"])
+def test_recovery_resolves_builtin_routine_argument_types(
+    exposed_database, superuser, server_roles, owner, recovery
+):
+    cascade = recovery == "cascade"
+    if cascade:
+        grantor = "anon"
+    else:
+        grantor = server_roles("grantor", f'NOSUPERUSER INHERIT IN ROLE "{owner}"')
+    grantee = "authenticated" if cascade else "anon"
+    targets = "public.type_overload(pg_catalog.text), public.type_overload(types.text)"
+    _run_sql(
+        exposed_database,
+        f"""
+        CREATE SCHEMA types;
+        CREATE DOMAIN types.text AS pg_catalog.text;
+        GRANT USAGE ON SCHEMA types TO PUBLIC;
+        CREATE FUNCTION public.type_overload(pg_catalog.text) RETURNS int
+          LANGUAGE sql AS 'SELECT 1';
+        CREATE FUNCTION public.type_overload(types.text) RETURNS int
+          LANGUAGE sql AS 'SELECT 2';
+        GRANT EXECUTE ON FUNCTION {targets} TO "{grantor}" WITH GRANT OPTION;
+        """,
+    )
+    _run_as_session_role(
+        superuser, grantor, f'GRANT EXECUTE ON FUNCTION {targets} TO "{grantee}";'
+    )
+    if recovery == "temporary":
+        _run_sql(
+            exposed_database,
+            f'REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION {targets} FROM "{grantor}";',
+        )
+
+    warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    builtin = "public.type_overload(text)"
+    shadow = "public.type_overload(types.text)"
+    (warning,) = [
+        warning for warning in warnings
+        if builtin in warning and (" has passed on " in warning) == cascade
+    ]
+    before = _data_api_grants(superuser)
+    builtin_grants = {grant for grant in before if grant.object == builtin}
+    assert builtin_grants
+    assert any(grant.object == shadow for grant in before)
+    assert _warnings(
+        _run_sql(superuser, "SET search_path = types, pg_catalog; " + _statement(warning))
+    ) == []
+    assert _data_api_grants(superuser) == before - builtin_grants
 
 
 def test_lockdown_turns_on_row_level_security_for_every_table(locked_database):

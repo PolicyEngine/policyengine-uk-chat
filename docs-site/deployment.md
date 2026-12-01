@@ -44,19 +44,28 @@ Access to a restricted Enhanced FRS source must also be available through
 
 ## Database
 
-Before merging migration 005 into `main`, or merging a later revision that
-creates a table or routine, complete the database steps below. The deployment
-workflow upgrades Alembic and then deploys the backend. It does not run 005.
+The deployment workflow upgrades Alembic and then deploys the backend. Run 005
+separately using a PostgreSQL connection to the target database as the tables' owner.
+Keep standard error visible or capture it in the operator's log, since it
+contains warnings about retained access and the SQL to resolve it.
 
-Run `alembic -c backend/alembic.ini upgrade head`, then run
-`supabase/migrations/005_lock_down_data_api.sql` in the Supabase SQL editor as
-the tables' owner. Resolve warnings about remaining access before merging.
-Retry 005 if it stops on a lock timeout. For later releases, apply the revision
-and run 005 before deploying. A new SECURITY DEFINER routine can
-receive PUBLIC EXECUTE when Alembic creates it, which can block startup.
-The backend refuses to start until the database reaches
-the Alembic head and its role can bypass row-level security on tables that
-have it. It also refuses while the Data API's `anon` or
+```bash
+psql -X --set=ON_ERROR_STOP=1 --file=supabase/migrations/005_lock_down_data_api.sql
+```
+
+- **First release with 005.** Before merging, confirm the database is at the
+  existing Alembic head, run 005, and resolve warnings about remaining access.
+- **Later releases that add a table or routine.** Pause automatic deployment
+  before merging. In one release window, run
+  `alembic -c backend/alembic.ini upgrade head` from the release commit,
+  rerun 005 and resolve access warnings, then deploy that same release. A
+  newly created SECURITY DEFINER routine can receive PUBLIC EXECUTE and
+  block startup. The old backend checks for its exact Alembic revision, so
+  plan for downtime between the upgrade and deployment.
+
+Retry 005 if it stops on a lock timeout. The backend refuses to start until the
+database reaches its Alembic head and its role can bypass row-level security
+on tables that have it. It also refuses while the Data API's `anon` or
 `authenticated` role can use the backend's schema and either holds a privilege
 on one of its tables or views or can execute one of its SECURITY DEFINER
 functions or procedures that belong to no extension.

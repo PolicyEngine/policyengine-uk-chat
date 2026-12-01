@@ -36,8 +36,9 @@ uses Supabase for auth only.
 
 `supabase/migrations/005_lock_down_data_api.sql` restricts object grants in
 `public` for both roles.
-Run it in the Supabase SQL editor after `alembic upgrade head`, as the role that
-owns the tables. It changes every object the running role owns, directly or
+Run it through `psql` after `alembic upgrade head`, as the role that owns the
+tables. Capture standard error to see the warnings and recovery SQL. It
+changes every object the running role owns, directly or
 through a role it inherits, and skips any other object with a warning that
 names the object and its owner. It turns on row-level security for each table
 it changes and revokes what PUBLIC, `anon` and `authenticated` hold on each
@@ -57,6 +58,9 @@ the necessary grant option in its own name, the warning gives:
 ```sql
 set role <grantor>; revoke <privileges> on <object> from <grantee>; reset role;
 ```
+
+Printed routine revokes set a local search path so the argument types resolve
+to the same overload that 005 inspected.
 
 A column grant's statement lists the column after the privilege; a direct
 table-level option also authorizes a column revoke. Otherwise, 005 prints one

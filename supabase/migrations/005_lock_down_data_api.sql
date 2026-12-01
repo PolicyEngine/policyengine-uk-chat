@@ -15,7 +15,7 @@
 -- stay, so unless another policy admits anon or authenticated, a SELECT grant
 -- someone adds back still reaches only the signed-in user's rows.
 --
--- Run it in the Supabase SQL editor after `alembic upgrade head`. It changes
+-- Run it through psql after `alembic upgrade head` and review stderr. It changes
 -- access only, reads no rows and can run more than once. It changes each object
 -- whose owner's privileges the running role holds, and skips any other with a
 -- warning naming the object and its owner.
@@ -89,13 +89,13 @@ begin;
 
 set local lock_timeout = '5s';
 
--- With an empty search path, regclass and regprocedure print each name with its
--- schema, so every statement below and in the warnings names its object
--- exactly, whatever search path a later session uses.
-set local search_path = '';
+-- Qualify application names and resolve built-in argument types before
+-- temporary types. Printed routine recovery uses the same search path.
+set local search_path = pg_catalog, pg_temp;
 
 do $$
 declare
+  recovery_begin constant text := 'begin; set local search_path = pg_catalog, pg_temp;';
   object record;
   role_name text;
   kept record;
@@ -110,6 +110,8 @@ declare
   relay_role text;
   relay_usage text;
   public_schema record;
+  warning_prefix text;
+  warning_suffix text;
 begin
   select not exists (
       select from aclexplode(n.nspacl) as x
@@ -168,6 +170,9 @@ begin
       continue;
     end if;
 
+    warning_prefix := case when object.relkind is null then recovery_begin || ' ' else '' end;
+    warning_suffix := case when object.relkind is null then ' commit;' else '' end;
+
     if object.relkind in ('r', 'p') and not object.relrowsecurity then
       execute format('alter table %s enable row level security', object.name);
     end if;
@@ -178,9 +183,9 @@ begin
       begin
         execute format('revoke all on %s %s from %s', object.keyword, object.name, role_name);
       exception when dependent_objects_still_exist then
-        raise warning '% has passed on a grant option on %, so this run revoked nothing from % there; this statement also revokes every grant that depends on that option: set role %; revoke all on % % from % cascade; reset role;',
-          role_name, object.name, role_name, quote_ident(current_user), object.keyword,
-          object.name, role_name;
+        raise warning '% has passed on a grant option on %, so this run revoked nothing from % there; this statement also revokes every grant that depends on that option: %set role %; revoke all on % % from % cascade; reset role;%',
+          role_name, object.name, role_name, warning_prefix, quote_ident(current_user),
+          object.keyword, object.name, role_name, warning_suffix;
       end;
     end loop;
 
@@ -303,9 +308,10 @@ begin
         grantor
     loop
       if not kept.needs_transaction then
-        raise warning '% granted % % on %, and this run kept it; revoke it with: set role %; revoke % on % % from %; reset role;',
+        raise warning '% granted % % on %, and this run kept it; revoke it with: %set role %; revoke % on % % from %; reset role;%',
           kept.grantor, kept.grantee, kept.privileges, object.name,
-          kept.grantor, kept.privileges, object.keyword, object.name, kept.grantee;
+          warning_prefix, kept.grantor, kept.privileges, object.keyword, object.name,
+          kept.grantee, warning_suffix;
       elsif not kept.grantor_oid = any(warned_grantors) then
         warned_grantors := array_append(warned_grantors, kept.grantor_oid);
         remedy := '';
@@ -362,7 +368,7 @@ begin
           end loop;
         end loop;
         if relay_columns is null then
-          remedy := format('begin; set role %s;', object.owner) || remedy;
+          remedy := recovery_begin || format(' set role %s;', object.owner) || remedy;
         else
           -- Preserve the column grant option through the table-level REVOKE
           -- with a second grantor. An option from the same owner would also
@@ -375,8 +381,8 @@ begin
               public_schema.owner, relay_role
             );
           end if;
-          remedy := format(
-            'begin; reset role; create role %1$I nologin noinherit; grant %1$I to session_user;'
+          remedy := recovery_begin || format(
+            ' reset role; create role %1$I nologin noinherit; grant %1$I to session_user;'
             '%6$s'
             ' set role %2$s; grant %3$s on table %4$s to %1$I with grant option;'
             ' reset role; set role %1$I; grant %3$s on table %4$s to %5$s with grant option;'
