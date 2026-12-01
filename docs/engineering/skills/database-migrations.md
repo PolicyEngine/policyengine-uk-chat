@@ -75,8 +75,11 @@ reinstates the owner's prior column grants and their grant options. Recovery
 orders downstream grantors before the grantor whose option they used.
 
 Run the SQL in the order 005 prints it, from a session that can `SET ROLE` to
-each named role. When a pre-existing column option has downstream grants, the
-recovery transaction creates a NOLOGIN role to supply a second column option
+each named role. If an object owner or grantor has lost `USAGE` on `public`,
+the recovery transaction grants it as the schema owner for the duration of
+the revoke and restores the schema ACL before commit. When a pre-existing
+column option has downstream grants, the recovery transaction creates a
+NOLOGIN role to supply a second column option
 during the restore. The warning asks for a session with `CREATEROLE` for that
 case. If `PUBLIC` lacks `USAGE` on the schema, the session also needs to
 `SET ROLE` to the schema owner to grant the temporary role access. The

@@ -2076,6 +2076,72 @@ def test_grouped_remedies_revoke_dependents_before_the_grantor_transaction(
     _assert_lockdown_closed(exposed_database)
 
 
+@pytest.mark.parametrize("recovery", ["direct", "temporary", "temporary-owner-without-usage"])
+def test_recovery_restores_schema_acl_when_grantor_has_lost_usage(
+    exposed_database, superuser, server_roles, owner, recovery
+):
+    grantor = server_roles("grantor", f'NOSUPERUSER INHERIT IN ROLE "{owner}"')
+    operator = server_roles(
+        "operator", f'NOSUPERUSER INHERIT IN ROLE "{owner}", "{grantor}"'
+    )
+    _run_sql(
+        exposed_database,
+        f"""
+        CREATE TABLE public.lost_schema_usage (id int);
+        GRANT SELECT ON public.lost_schema_usage TO "{grantor}" WITH GRANT OPTION;
+        """,
+    )
+    _run_as_session_role(
+        superuser, grantor, "GRANT SELECT ON public.lost_schema_usage TO anon;"
+    )
+    if recovery != "direct":
+        _run_sql(
+            exposed_database,
+            f'REVOKE GRANT OPTION FOR SELECT ON public.lost_schema_usage FROM "{grantor}";',
+        )
+    _run_sql(
+        superuser,
+        f"""
+        ALTER SCHEMA public OWNER TO "{owner}";
+        REVOKE "{owner}" FROM "{grantor}";
+        REVOKE USAGE ON SCHEMA public FROM PUBLIC;
+        """,
+    )
+    migration_runner = exposed_database
+    if recovery == "temporary-owner-without-usage":
+        schema_owner = server_roles("schema_owner", "NOSUPERUSER")
+        _run_sql(
+            superuser,
+            f"""
+            ALTER SCHEMA public OWNER TO "{schema_owner}";
+            GRANT "{schema_owner}" TO "{operator}";
+            REVOKE anon, authenticated, service_role FROM "{owner}";
+            """,
+        )
+        migration_runner = superuser
+    schema_acl = text(
+        "SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public'"
+    )
+    usage = text("SELECT has_schema_privilege(:role, 'public', 'USAGE')")
+    with superuser.connect() as connection:
+        before_schema_acl = connection.scalar(schema_acl)
+        assert not connection.scalar(usage, {"role": grantor})
+        if migration_runner is superuser:
+            assert not connection.scalar(usage, {"role": owner})
+
+    (warning,) = _warnings(_run_sql(migration_runner, LOCKDOWN.read_text()))
+    grant = Grant("public.lost_schema_usage", None, "anon", grantor, "SELECT")
+    assert grant in _data_api_grants(superuser)
+    before_grantor_acl = _grantee_acl_entries(superuser, grantor)
+    assert _warnings(
+        _run_as_session_role(superuser, operator, _statement(warning))
+    ) == []
+    assert _grantee_acl_entries(superuser, grantor) == before_grantor_acl
+    with superuser.connect() as connection:
+        assert connection.scalar(schema_acl) == before_schema_acl
+    _assert_lockdown_closed(migration_runner)
+
+
 def test_kept_grant_transaction_rolls_back_if_another_grant_depends_on_its_option(
     exposed_database, superuser, server_roles, owner
 ):

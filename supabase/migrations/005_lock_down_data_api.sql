@@ -112,8 +112,11 @@ declare
   public_schema record;
   warning_prefix text;
   warning_suffix text;
+  roles_needing_usage text;
+  grant_schema_usage text;
+  revoke_schema_usage text;
 begin
-  select not exists (
+  select n.oid, not exists (
       select from aclexplode(n.nspacl) as x
       where x.grantee = 0 and x.privilege_type = 'USAGE'
     ) as relay_needs_usage,
@@ -307,11 +310,41 @@ begin
         grantee,
         grantor
     loop
+      -- A grant can outlive its grantor's USAGE on the schema. The same can
+      -- happen to an object owner when a different role ran this migration.
+      select string_agg(needed.oid::regrole::text, ', ' order by needed.oid)
+      into roles_needing_usage
+      from (
+        select kept.grantor_oid as oid
+        union
+        select object.owner::oid where kept.needs_transaction
+      ) as needed
+      where not has_schema_privilege(needed.oid, public_schema.oid, 'USAGE');
+
+      grant_schema_usage := '';
+      revoke_schema_usage := '';
+      if roles_needing_usage is not null then
+        grant_schema_usage := format(
+          ' set role %s; grant usage on schema public to %s; reset role;',
+          public_schema.owner, roles_needing_usage
+        );
+        revoke_schema_usage := format(
+          ' set role %s; revoke usage on schema public from %s; reset role;',
+          public_schema.owner, roles_needing_usage
+        );
+      end if;
+
       if not kept.needs_transaction then
-        raise warning '% granted % % on %, and this run kept it; revoke it with: %set role %; revoke % on % % from %; reset role;%',
-          kept.grantor, kept.grantee, kept.privileges, object.name,
-          warning_prefix, kept.grantor, kept.privileges, object.keyword, object.name,
-          kept.grantee, warning_suffix;
+        remedy := format('set role %s; revoke %s on %s %s from %s; reset role;',
+          kept.grantor, kept.privileges, object.keyword, object.name, kept.grantee);
+        if roles_needing_usage is not null then
+          remedy := recovery_begin || grant_schema_usage || ' ' || remedy
+            || revoke_schema_usage || ' commit;';
+        else
+          remedy := warning_prefix || remedy || warning_suffix;
+        end if;
+        raise warning '% granted % % on %, and this run kept it; revoke it with: %',
+          kept.grantor, kept.grantee, kept.privileges, object.name, remedy;
       elsif not kept.grantor_oid = any(warned_grantors) then
         warned_grantors := array_append(warned_grantors, kept.grantor_oid);
         remedy := '';
@@ -368,7 +401,8 @@ begin
           end loop;
         end loop;
         if relay_columns is null then
-          remedy := recovery_begin || format(' set role %s;', object.owner) || remedy;
+          remedy := recovery_begin || grant_schema_usage
+            || format(' set role %s;', object.owner) || remedy;
         else
           -- Preserve the column grant option through the table-level REVOKE
           -- with a second grantor. An option from the same owner would also
@@ -381,7 +415,7 @@ begin
               public_schema.owner, relay_role
             );
           end if;
-          remedy := recovery_begin || format(
+          remedy := recovery_begin || grant_schema_usage || format(
             ' reset role; create role %1$I nologin noinherit; grant %1$I to session_user;'
             '%6$s'
             ' set role %2$s; grant %3$s on table %4$s to %1$I with grant option;'
@@ -417,12 +451,13 @@ begin
             ' reset role; set role %1$I; revoke %3$s on table %4$s from %5$s;'
             ' reset role; set role %2$s; revoke %3$s on table %4$s from %1$I;'
             '%6$s'
-            ' reset role; drop role %1$I; commit;',
+            ' reset role; drop role %1$I;',
             relay_role, object.owner, relay_columns, object.name, kept.grantor, relay_usage
           );
         else
-          remedy := remedy || ' reset role; commit;';
+          remedy := remedy || ' reset role;';
         end if;
+        remedy := remedy || revoke_schema_usage || ' commit;';
         raise warning '% made grants to PUBLIC, anon or authenticated on %, and this run kept them. This transaction temporarily supplies its missing grant options; if other grants on the object depend on an option, restoring its prior privileges fails with 2BP01 and PostgreSQL rolls the whole transaction back, so nothing changes%; revoke it with: %',
           kept.grantor, object.name,
           case when relay_columns is null then '' else
