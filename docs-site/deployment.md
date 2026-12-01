@@ -44,31 +44,55 @@ Access to a restricted Enhanced FRS source must also be available through
 
 ## Database
 
-The deployment workflow upgrades Alembic and then deploys the backend. Run 005
-separately using a PostgreSQL connection to the target database as the tables' owner.
-Keep standard error visible or capture it in the operator's log, since it
-contains warnings about retained access and the SQL to resolve it.
+The production and preview deploy workflows pass the same URL as
+`DATABASE_URL` and `ALEMBIC_DATABASE_URL`. Run 005 as the role used by that
+URL so the global routine default applies to routines Alembic creates. The
+default removes built-in PUBLIC EXECUTE in every schema for future routines
+created by that role. The current Alembic revisions create no routines. Other
+creators keep their own defaults, and 005 leaves `USAGE` on `public` in place.
+
+Choose a route for applying 005.
+
+- With `psql`, read stderr for warnings about retained grants and the printed
+  recovery SQL.
 
 ```bash
 psql -X --set=ON_ERROR_STOP=1 --file=supabase/migrations/005_lock_down_data_api.sql
 ```
 
-- **First release with 005.** Before merging, confirm the database is at the
-  existing Alembic head, run 005, and resolve warnings about remaining access.
-- **Later releases that add a table or routine.** Pause automatic deployment
-  before merging. In one release window, run
-  `alembic -c backend/alembic.ini upgrade head` from the release commit,
-  rerun 005 and resolve access warnings, then deploy that same release. A
-  newly created SECURITY DEFINER routine can receive PUBLIC EXECUTE and
-  block startup. The old backend checks for its exact Alembic revision, so
-  plan for downtime between the upgrade and deployment.
+- In the Supabase SQL editor, run `supabase/migrations/005_lock_down_data_api.sql`
+  and then run `supabase/data_api_privilege_report.sql`. The editor returns
+  result rows through postgres-meta. Migration warnings are absent from the
+  editor output. Read the closing report for remaining PostgreSQL object
+  privileges and the separate schema `USAGE` field.
 
-Retry 005 if it stops on a lock timeout. The backend refuses to start until the
-database reaches its Alembic head and its role can bypass row-level security
-on tables that have it. It also refuses while the Data API's `anon` or
-`authenticated` role can use the backend's schema and either holds a privilege
-on one of its tables or views or can execute one of its SECURITY DEFINER
-functions or procedures that belong to no extension.
+- **First release with 005.** Before merging, confirm the database is at the
+  existing Alembic head. Check both requirements for the backend runtime role
+  before applying 005.
+  - It needs every table and sequence privilege the app uses through ownership,
+    inheritance from a role other than `anon` or `authenticated`, or grants
+    made to it directly. 005 revokes grants to PUBLIC and both roles.
+    `BYPASSRLS` provides no table or sequence privileges.
+  - It also needs to own the app's tables, inherit their owner's privileges,
+    or have `BYPASSRLS`. 005 enables row-level security on each `public` table
+    whose owner's privileges the running role holds. Forced row-level security
+    also applies to ordinary owners.
+
+  Startup validates the Alembic revision. The runtime grants and row-level
+  security checks belong to the operator. Run 005 and resolve retained grants
+  before merging.
+- **Every Alembic upgrade.** Pause automatic deployment before merging. In one
+  release step, run
+  `alembic -c backend/alembic.ini upgrade head` from the release commit,
+  rerun 005 and resolve retained grants, then deploy that same release. The
+  old backend checks for its exact Alembic revision, so plan for downtime
+  between the upgrade and deployment.
+
+Retry 005 if it stops on a lock timeout. Rerun it after any new table, view,
+materialized view, sequence, routine, or grant in `public`. Run 005 while
+other sessions are creating no objects in `public`. A rerun processes any
+objects created during an earlier run, subject to the same ownership and
+signature checks.
 
 ## Version checks
 

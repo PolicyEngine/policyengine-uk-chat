@@ -53,28 +53,19 @@ from conftest import requires_test_postgres
 from conversations.models import ChatConversation
 from conversation_context.models import ConversationContext
 from persistence.context_repository import SQLConversationContextRepository
-from persistence.database_namespace import namespaced_engine
 from persistence.idempotency import (
     IdempotencyDecision,
     SQLIdempotencyRepository,
     request_fingerprint,
 )
 from persistence.migration_adoption import MANAGED_TABLES
-from persistence.schema import (
-    LOCKDOWN_MIGRATION,
-    DatabaseSchemaError,
-    DataApiExposure,
-    RowSecurityGap,
-    data_api_exposure,
-    expected_schema_revision,
-    row_security_gaps,
-    verify_database_schema,
-)
+from persistence.schema import expected_schema_revision, verify_database_schema
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_CONFIG = REPO_ROOT / "backend/alembic.ini"
 SUPABASE_MIGRATIONS = REPO_ROOT / "supabase/migrations"
-LOCKDOWN = REPO_ROOT / LOCKDOWN_MIGRATION
+LOCKDOWN = SUPABASE_MIGRATIONS / "005_lock_down_data_api.sql"
+PRIVILEGE_REPORT = SUPABASE_MIGRATIONS.parent / "data_api_privilege_report.sql"
 POSTGRES_URL = os.environ.get("CAPABILITY_TEST_POSTGRES_URL")
 # Tests that create server-wide roles hold this advisory lock until they end,
 # so pytest-xdist workers on one server don't create and drop the same roles
@@ -100,15 +91,6 @@ ALL_TABLES = MANAGED_TABLES | BILLING_TABLES | {
     PARTITIONED_TABLE,
     PARTITION,
 }
-# The startup check's name for each kind of relation.
-KIND_NAMES = {
-    "r": "table",
-    "p": "table",
-    "v": "view",
-    "m": "materialized view",
-    "f": "foreign table",
-}
-COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
 FIRST_USER = "00000000-0000-0000-0000-00000000000a"
 SECOND_USER = "00000000-0000-0000-0000-00000000000b"
 USER_WITHOUT_CREDITS = "00000000-0000-0000-0000-00000000000c"
@@ -491,9 +473,8 @@ def _grantee_acl_entries(engine: Engine, role: str) -> list[tuple[Any, ...]]:
 
 
 def _assert_lockdown_closed(engine: Engine) -> None:
-    """Check the same privilege paths startup checks, and a silent rerun."""
+    """Check that neither role holds a privilege in public, and a silent rerun."""
     assert _data_api_access(engine) == []
-    assert data_api_exposure(engine) == []
     verify_database_schema(engine)
     assert _warnings(_run_sql(engine, LOCKDOWN.read_text())) == []
 
@@ -624,16 +605,15 @@ def server_lock() -> Iterator[None]:
         yield
 
 
-@pytest.fixture
-def data_api_roles(server_lock) -> Iterator[None]:
+@contextmanager
+def _data_api_roles() -> Iterator[None]:
     """Create the Supabase roles for one test, keeping any that already exist."""
-    del server_lock
     with _admin() as connection:
-        existing = set(
-            connection.scalars(
-                text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names)"),
+        existing = dict(
+            connection.execute(
+                text("SELECT rolname, rolinherit FROM pg_roles WHERE rolname = ANY(:names)"),
                 {"names": list(ROLES)},
-            )
+            ).all()
         )
         created = [role for role in ROLES if role not in existing]
         for role in created:
@@ -645,6 +625,33 @@ def data_api_roles(server_lock) -> Iterator[None]:
         with _admin() as connection:
             for role in created:
                 connection.execute(text(f"DROP ROLE {role}"))
+            for role, inherits in existing.items():
+                attribute = "INHERIT" if inherits else "NOINHERIT"
+                connection.execute(text(f"ALTER ROLE {role} {attribute}"))
+
+
+@pytest.fixture
+def data_api_roles(server_lock) -> Iterator[None]:
+    del server_lock
+    with _data_api_roles():
+        yield
+
+
+def test_data_api_roles_restores_existing_inheritance(data_api_roles):
+    with _admin() as connection:
+        connection.execute(text("ALTER ROLE anon INHERIT"))
+        connection.execute(text("ALTER ROLE authenticated NOINHERIT"))
+    with _data_api_roles():
+        with _admin() as connection:
+            connection.execute(text("ALTER ROLE anon NOINHERIT"))
+            connection.execute(text("ALTER ROLE authenticated INHERIT"))
+    with _admin() as connection:
+        assert connection.execute(
+            text(
+                "SELECT rolname, rolinherit FROM pg_roles "
+                "WHERE rolname IN ('anon', 'authenticated') ORDER BY rolname"
+            )
+        ).all() == [("anon", True), ("authenticated", False)]
 
 
 @pytest.fixture
@@ -938,7 +945,7 @@ def test_privilege_lists_follow_the_server_version(exposed_database):
     assert routines == {"EXECUTE"}
 
 
-def test_fixture_starts_open_to_both_roles(exposed_database, owner):
+def test_fixture_starts_open_to_both_roles(exposed_database):
     """Without this, the closure tests below could pass on a closed fixture."""
     assert set(_public_tables(exposed_database)) == ALL_TABLES
     privileges = _object_privileges(exposed_database)
@@ -953,26 +960,6 @@ def test_fixture_starts_open_to_both_roles(exposed_database, owner):
     }
     assert [privilege for privilege, held in privileges if not held] == []
 
-    with exposed_database.connect() as connection:
-        relations = connection.execute(
-            text(
-                "SELECT relname::text, relkind::text FROM pg_class "
-                "WHERE relnamespace = 'public'::regnamespace "
-                "AND relkind IN ('r', 'p', 'v', 'm', 'f')"
-            )
-        ).all()
-    expected = [
-        DataApiExposure(role, KIND_NAMES[kind], name, owner)
-        for role in DATA_API_ROLES
-        for name, kind in relations
-    ] + [
-        DataApiExposure(role, "function", DEFINER_FUNCTION, owner)
-        for role in DATA_API_ROLES
-    ]
-    assert sorted(data_api_exposure(exposed_database)) == sorted(expected)
-    with pytest.raises(DatabaseSchemaError, match=LOCKDOWN_MIGRATION):
-        verify_database_schema(exposed_database)
-
     # Default privileges for tables (r), sequences (S) and routines (f).
     with exposed_database.connect() as connection:
         assert sorted(tuple(row) for row in connection.execute(_DEFAULT_GRANTS)) == sorted(
@@ -982,16 +969,45 @@ def test_fixture_starts_open_to_both_roles(exposed_database, owner):
         )
 
 
-def test_lockdown_leaves_both_roles_no_privilege_in_public(exposed_database):
+def test_lockdown_leaves_both_roles_no_privilege_in_public(exposed_database, owner):
     assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
     assert _data_api_access(exposed_database) == []
-    assert data_api_exposure(exposed_database) == []
     with exposed_database.connect() as connection:
         assert connection.execute(_DEFAULT_GRANTS).all() == []
-        # The lockdown changes default privileges in public only.
-        assert connection.scalars(
-            text("SELECT defaclobjtype::text FROM pg_default_acl WHERE defaclnamespace = 0")
-        ).all() == []
+        assert connection.execute(
+            text(
+                """
+                SELECT d.defaclobjtype::text, pg_get_userbyid(a.grantee), a.privilege_type
+                FROM pg_default_acl AS d
+                CROSS JOIN LATERAL aclexplode(d.defaclacl) AS a
+                WHERE d.defaclnamespace = 0
+                """
+            )
+        ).all() == [("f", owner, "EXECUTE")]
+
+
+def test_closing_privilege_report_lists_retained_privileges(locked_database):
+    _run_sql(
+        locked_database,
+        """
+        GRANT SELECT ON public.user_credits TO anon;
+        GRANT UPDATE (title) ON public.chat_conversations TO authenticated;
+        GRANT USAGE ON SEQUENCE public.standalone_sequence TO anon;
+        GRANT EXECUTE ON FUNCTION public.count_conversations() TO authenticated;
+        """,
+    )
+    with locked_database.connect() as connection:
+        rows = connection.execute(text(PRIVILEGE_REPORT.read_text())).all()
+    assert {(row.role, row.object_kind, row.object_name, row.privilege) for row in rows} == {
+        ("anon", "table", "public.user_credits", "SELECT"),
+        ("authenticated", "column", "public.chat_conversations.title", "UPDATE"),
+        ("anon", "sequence", "public.standalone_sequence", "USAGE"),
+        ("authenticated", "routine", "public.count_conversations()", "EXECUTE"),
+    }
+    assert all(row.schema_usage for row in rows)
+    assert _warnings(_run_sql(locked_database, LOCKDOWN.read_text())) == []
+    with locked_database.connect() as connection:
+        assert connection.execute(text(PRIVILEGE_REPORT.read_text())).all() == []
 
 
 def test_each_probe_needs_its_grant_and_the_lockdown_denies_it(locked_database):
@@ -1029,6 +1045,71 @@ def test_lockdown_closes_procedures_with_overlapping_argument_types(exposed_data
     assert overloads <= {privilege.object for privilege in _data_api_access(exposed_database)}
     assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
     _assert_lockdown_closed(exposed_database)
+
+
+def test_lockdown_skips_routine_when_runner_cannot_name_signature_type(
+    exposed_database, superuser, owner
+):
+    _run_sql(
+        superuser,
+        f"""
+        CREATE SCHEMA hidden;
+        CREATE DOMAIN hidden.t AS integer;
+        CREATE FUNCTION public.f(hidden.t) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        CREATE FUNCTION public.result_only(OUT value hidden.t)
+          LANGUAGE sql AS 'SELECT 1::hidden.t';
+        ALTER FUNCTION public.f(hidden.t) OWNER TO "{owner}";
+        ALTER FUNCTION public.result_only() OWNER TO "{owner}";
+        GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO anon;
+        SET ROLE "{owner}";
+        CREATE TABLE public.t1 (id integer);
+        GRANT SELECT ON public.t1 TO anon, authenticated;
+        """,
+    )
+    function_acl = text(
+        "SELECT proacl::text FROM pg_proc WHERE oid = 'public.f(hidden.t)'::regprocedure"
+    )
+    with superuser.connect() as connection:
+        assert not connection.scalar(
+            text("SELECT has_schema_privilege(:role, 'hidden', 'USAGE')"), {"role": owner}
+        )
+        before = connection.scalar(function_acl)
+        assert before is not None
+    warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert len(warnings) == 1
+    assert "skipped public.f(hidden.t)" in warnings[0] and "USAGE" in warnings[0]
+    assert "revoke it with" not in warnings[0]
+    assert {item.object for item in _data_api_access(exposed_database)} == {"f(hidden.t)"}
+    with superuser.connect() as connection:
+        assert connection.scalar(function_acl) == before
+
+
+def test_lockdown_reports_manual_recovery_when_grantor_cannot_name_signature_type(
+    exposed_database, superuser, server_roles, owner
+):
+    grantor = server_roles("grantor", "NOSUPERUSER")
+    _run_sql(
+        superuser,
+        f"""
+        CREATE SCHEMA hidden;
+        CREATE DOMAIN hidden.t AS integer;
+        GRANT USAGE ON SCHEMA hidden TO "{owner}", "{grantor}";
+        SET ROLE "{owner}";
+        CREATE FUNCTION public.f(hidden.t) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO "{grantor}" WITH GRANT OPTION;
+        """,
+    )
+    _run_as_session_role(
+        superuser, grantor, "GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO anon;"
+    )
+    _run_sql(superuser, f'REVOKE USAGE ON SCHEMA hidden FROM "{grantor}";')
+    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert f"{grantor} granted anon EXECUTE on public.f(hidden.t)" in warning
+    assert "grantor lacks USAGE on argument type schemas hidden" in warning
+    assert "revoke it with" not in warning
+    assert _data_api_grants(superuser) == {
+        Grant("public.f(hidden.t)", None, "anon", grantor, "EXECUTE")
+    }
 
 
 @pytest.mark.parametrize("recovery", ["direct", "temporary", "cascade"])
@@ -1134,7 +1215,7 @@ def test_lockdown_preserves_an_unrelated_billing_policy(exposed_database):
     _assert_lockdown_closed(exposed_database)
 
 
-def test_own_row_policies_limit_a_select_grant_added_back(locked_database, owner):
+def test_own_row_policies_limit_a_select_grant_added_back(locked_database):
     with locked_database.connect() as connection:
         for table in BILLING_TABLES:
             statement = f"SELECT user_id FROM public.{table}"
@@ -1155,11 +1236,6 @@ def test_own_row_policies_limit_a_select_grant_added_back(locked_database, owner
                     grant=f"GRANT SELECT ON public.{table} TO {role}",
                 )
                 assert rows == []
-
-    _run_sql(locked_database, "GRANT SELECT ON public.user_credits TO authenticated")
-    assert data_api_exposure(locked_database) == [
-        DataApiExposure("authenticated", "table", "user_credits", owner)
-    ]
 
 
 @pytest.mark.parametrize("billing_grants", ["legacy", "public", "none"])
@@ -1438,7 +1514,7 @@ def test_a_rerun_waits_for_no_reader(locked_database, superuser, owner):
     assert _data_api_access(locked_database) == []
 
 
-def test_objects_created_later_until_the_rerun(locked_database, owner):
+def test_objects_created_later_until_the_rerun(locked_database):
     _run_sql(
         locked_database,
         """
@@ -1451,29 +1527,14 @@ def test_objects_created_later_until_the_rerun(locked_database, owner):
           SECURITY DEFINER AS $$ SELECT count(*) FROM public.chat_conversations $$;
         """,
     )
-    # Relations and sequences get no grant for either role. Each new function
-    # gets PostgreSQL's default EXECUTE for PUBLIC.
-    assert _data_api_access(locked_database) == [
-        Privilege(role, "routine", function, "EXECUTE")
-        for role in DATA_API_ROLES
-        for function in ("added_later_definer()", "added_later_invoker()")
-    ]
+    # The runner's new relations, sequences and routines give neither role a grant.
+    assert _data_api_access(locked_database) == []
     with locked_database.connect() as connection:
         assert connection.scalar(
             text("SELECT has_table_privilege('service_role', 'added_later', 'SELECT')")
         )
-        # The definer function reads rows anon can't read directly.
         assert _denied(connection, "anon", "SELECT count(*) FROM public.chat_conversations")
-        assert _rows_as(connection, "anon", "SELECT public.added_later_definer() AS n")[0].n == 1
-
-    assert data_api_exposure(locked_database) == [
-        DataApiExposure(role, "function", "added_later_definer()", owner)
-        for role in DATA_API_ROLES
-    ]
-    with pytest.raises(
-        DatabaseSchemaError, match=r"anon on function added_later_definer\(\)"
-    ):
-        verify_database_schema(locked_database)
+        assert _denied(connection, "anon", "SELECT public.added_later_definer()")
 
     assert _warnings(_run_sql(locked_database, LOCKDOWN.read_text())) == []
     assert _data_api_access(locked_database) == []
@@ -1482,6 +1543,35 @@ def test_objects_created_later_until_the_rerun(locked_database, owner):
             text("SELECT relrowsecurity FROM pg_class WHERE relname = 'added_later'")
         )
     assert verify_database_schema(locked_database) == _head()
+
+
+def test_runner_routine_default_revoke_applies_across_schemas(locked_database, superuser):
+    _run_sql(
+        locked_database,
+        """
+        CREATE SCHEMA elsewhere;
+        CREATE FUNCTION public.runner_function() RETURNS int LANGUAGE sql AS 'SELECT 1';
+        CREATE PROCEDURE public.runner_procedure() LANGUAGE sql AS 'SELECT 1';
+        CREATE FUNCTION elsewhere.runner_function() RETURNS int LANGUAGE sql AS 'SELECT 1';
+        CREATE PROCEDURE elsewhere.runner_procedure() LANGUAGE sql AS 'SELECT 1';
+        """,
+    )
+    _run_sql(
+        superuser,
+        "CREATE FUNCTION public.other_role_function() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+    )
+    with locked_database.connect() as connection:
+        for schema in ("public", "elsewhere"):
+            for routine in ("runner_function()", "runner_procedure()"):
+                assert not connection.scalar(
+                    text("SELECT has_function_privilege('anon', :routine, 'EXECUTE')"),
+                    {"routine": f"{schema}.{routine}"},
+                )
+        assert connection.scalar(
+            text(
+                "SELECT has_function_privilege('anon', 'public.other_role_function()', 'EXECUTE')"
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -1561,29 +1651,11 @@ def test_lockdown_skips_objects_another_role_owns_and_commits_the_rest(
                 )
             )
         ) == ["admin_notes", "distant_notes"]
-    # Neither table has row-level security, so neither hides rows from the owner.
-    assert row_security_gaps(exposed_database) == []
-
-    assert sorted(data_api_exposure(exposed_database)) == sorted(
-        [
-            DataApiExposure("anon", "function", "admin_definer()", other),
-            DataApiExposure("anon", "table", "admin_notes", other),
-            DataApiExposure("authenticated", "function", "admin_definer()", other),
-            DataApiExposure("anon", "function", "distant_definer()", distant),
-            DataApiExposure("anon", "table", "distant_notes", distant),
-            DataApiExposure("authenticated", "function", "distant_definer()", distant),
-        ]
-    )
-    with pytest.raises(DatabaseSchemaError) as raised:
-        verify_database_schema(exposed_database)
-    assert f"admin_notes (owner {other})" in str(raised.value)
-    assert f"distant_notes (owner {distant})" in str(raised.value)
-
     # The lockdown changes only the running role's default privileges.
     _run_sql(superuser, f'SET ROLE "{other}"; CREATE TABLE public.admin_notes_later (id int)')
-    assert DataApiExposure(
-        "anon", "table", "admin_notes_later", other
-    ) in data_api_exposure(exposed_database)
+    assert Privilege("anon", "r", "admin_notes_later", "SELECT") in _data_api_access(
+        exposed_database
+    )
 
 
 # The privilege a grant-option chain passes on, by kind of object.
@@ -1597,7 +1669,8 @@ class Chain(NamedTuple):
     kind: str
     # The object as _data_api_access names it.
     access_name: str
-    # The object as the startup check names it, or None if the check skips it.
+    # The unqualified name of a relation other than a sequence, or of a
+    # SECURITY DEFINER routine; otherwise None.
     report_name: str | None
     owner: str
 
@@ -1728,23 +1801,6 @@ def test_lockdown_names_each_grant_it_keeps_with_the_statement_that_revokes_it(
         }
     )
 
-    # The startup check reports the relations and the definer routine.
-    expected = {
-        DataApiExposure(
-            role,
-            "function" if chain.kind == "routine" else KIND_NAMES[chain.kind],
-            chain.report_name,
-            chain.owner,
-        )
-        for chain in chains
-        if chain.report_name is not None
-        for role in reached(chain.grantee)
-    }
-    assert any(item.kind == "function" for item in expected)
-    assert sorted(data_api_exposure(exposed_database)) == sorted(expected)
-    with pytest.raises(DatabaseSchemaError, match="The Supabase Data API can reach"):
-        verify_database_schema(exposed_database)
-
     # Each statement revokes its warning's grant and nothing else, with no
     # warning from PostgreSQL, and then a rerun finds nothing to report.
     for warning in warnings:
@@ -1752,7 +1808,6 @@ def test_lockdown_names_each_grant_it_keeps_with_the_statement_that_revokes_it(
         assert _warnings(_run_sql(superuser, _statement(warning))) == [], warning
         assert _data_api_grants(superuser) == before - kept[warning], warning
     assert _data_api_access(exposed_database) == []
-    assert data_api_exposure(exposed_database) == []
     assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
 
 
@@ -1841,7 +1896,7 @@ def test_kept_grant_transaction_restores_a_grantor_that_inherits_the_owner(
     warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
     assert len(warnings) == 1
     assert "public.shifted_grant" in warnings[0]
-    assert data_api_exposure(exposed_database)
+    assert _data_api_access(exposed_database)
     if kind == "routine":
         with exposed_database.connect() as connection:
             assert [
@@ -1897,7 +1952,7 @@ def test_kept_column_grant_transaction_restores_a_grantor_without_table_privileg
     warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
     assert len(warnings) == 1, warnings
     assert "public.column_grants" in warnings[0]
-    assert data_api_exposure(exposed_database)
+    assert _data_api_access(exposed_database)
     before = _grantee_acl_entries(superuser, grantor)
     assert before == []
     assert _warnings(
@@ -2176,8 +2231,9 @@ def test_lockdown_reports_grants_from_promoted_superuser_for_manual_recovery(
     assert f"{grantor} granted anon SELECT on public.historical_grant" in warning
     assert "Resolve this historical grant during role maintenance" in warning
     assert "; revoke it with: " not in warning
-    with pytest.raises(DatabaseSchemaError, match="anon on table historical_grant"):
-        verify_database_schema(exposed_database)
+    assert Privilege("anon", "r", "historical_grant", "SELECT") in _data_api_access(
+        exposed_database
+    )
 
     # A database administrator resolves the role change separately and reruns 005.
     _run_sql(superuser, f'ALTER ROLE "{grantor}" NOSUPERUSER;')
@@ -2340,10 +2396,10 @@ def test_lockdown_warns_only_about_memberships_that_inherit_privileges(
     try:
         warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
         expected = {
-            DataApiExposure(member, "table", "inherited_notes", owner),
-            DataApiExposure(member, "function", "inherited_reader()", owner),
+            Privilege(member, "r", "inherited_notes", "SELECT"),
+            Privilege(member, "routine", "inherited_reader()", "EXECUTE"),
         }
-        assert set(data_api_exposure(exposed_database)) == (expected if inherits else set())
+        assert set(_data_api_access(exposed_database)) == (expected if inherits else set())
         with exposed_database.connect() as connection:
             if inherits:
                 assert [
@@ -2372,8 +2428,7 @@ def test_lockdown_warns_only_about_memberships_that_inherit_privileges(
     finally:
         _run_sql(
             superuser,
-            " ".join(f'REVOKE "{role}" FROM {member};' for role in inherited_roles)
-            + f" ALTER ROLE {member} NOINHERIT;",
+            " ".join(f'REVOKE "{role}" FROM {member};' for role in inherited_roles),
         )
 
 
@@ -2439,8 +2494,8 @@ def test_the_printed_membership_revoke_needs_the_grantors_privileges(
         ]
         assert len(warnings) == 1, warnings
         statement = _statement(warnings[0])
-        assert DataApiExposure("anon", "table", "granted_notes", owner) in set(
-            data_api_exposure(exposed_database)
+        assert Privilege("anon", "r", "granted_notes", "SELECT") in set(
+            _data_api_access(exposed_database)
         )
         if version < 160000:
             # Before 16, any role with ADMIN OPTION removes the membership.
@@ -2475,7 +2530,6 @@ def test_the_printed_membership_revoke_needs_the_grantors_privileges(
                 f'REVOKE "{inherited}" FROM anon'
                 + (f" GRANTED BY {recorded};" if version >= 160000 else ";"),
             )
-        _run_sql(superuser, "ALTER ROLE anon NOINHERIT;")
 
 
 MembershipStep = tuple[str, str, str | None, bool, bool]
@@ -3029,6 +3083,11 @@ def test_a_loop_of_admin_grants_takes_cascade(
         _membership_revoke(role, (quoted(member), quoted(grantor))).replace(";", " cascade;")
         for member, grantor in cascades
     ]
+    if len(cascades) == 2:
+        # Anon still has its other ADMIN OPTION after the first plain revoke.
+        first_plain = statements[0].replace(" cascade;", ";")
+        assert _warnings(_run_sql(superuser, f"BEGIN; {first_plain} ROLLBACK;")) == []
+        assert _memberships(superuser, role) == before
     plain = " ".join(statement.replace(" cascade;", ";") for statement in statements)
     with pytest.raises(DependentObjectsStillExist):
         _run_sql(superuser, f"BEGIN; {plain} ROLLBACK;")
@@ -3187,7 +3246,6 @@ def test_before_16_a_membership_revoke_ignores_what_the_member_granted(
         _run_sql(
             superuser,
             f'REVOKE "{role}" FROM anon; REVOKE "{role}" FROM authenticated; '
-            "ALTER ROLE anon NOINHERIT; ALTER ROLE authenticated NOINHERIT;",
         )
 
 
@@ -3411,17 +3469,6 @@ def test_lockdown_warns_when_anon_has_passed_on_a_grant_option(
                 "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')"
             )
         )
-    assert sorted(data_api_exposure(exposed_database)) == sorted(
-        DataApiExposure(role, kind, name, owner)
-        for role in DATA_API_ROLES
-        for kind, name in (
-            ("table", PARTITIONED_TABLE),
-            ("table", UNMANAGED_TABLE),
-            ("table", "chat_conversations"),
-            ("view", VIEW),
-            ("function", DEFINER_FUNCTION),
-        )
-    )
 
     # When a superuser runs them in the order 005 prints them, the kept-grant
     # statements close all six objects. So do the CASCADE statements on their
@@ -3437,7 +3484,6 @@ def test_lockdown_warns_when_anon_has_passed_on_a_grant_option(
     assert _data_api_grants(superuser) == set()
     assert _data_api_access(exposed_database) == []
     assert _warnings(_run_sql(exposed_database, LOCKDOWN.read_text())) == []
-    assert data_api_exposure(exposed_database) == []
 
 
 def test_lockdown_warns_about_defaults_for_every_schema(
@@ -3509,8 +3555,7 @@ def test_lockdown_warns_about_defaults_for_every_schema(
         # The owner's defaults in public grant none of the three anything.
         assert connection.execute(_DEFAULT_GRANTS).all() == []
 
-    # Until the rerun, objects created later get what those defaults grant,
-    # and the startup check reports the tables and the definer function.
+    # Until the rerun, objects created later get what those defaults grant.
     _run_sql(
         exposed_database,
         """
@@ -3526,19 +3571,9 @@ def test_lockdown_warns_about_defaults_for_every_schema(
             Privilege("anon", "r", "later_table", "SELECT"),
             Privilege("anon", "S", "later_sequence", "USAGE"),
             Privilege("authenticated", "S", "later_sequence", "USAGE"),
-            Privilege("anon", "routine", "later_definer()", "EXECUTE"),
             Privilege("authenticated", "routine", "later_definer()", "EXECUTE"),
             Privilege("anon", "r", "delegate_later", "INSERT"),
             Privilege("authenticated", "r", "delegate_later", "INSERT"),
-        ]
-    )
-    assert sorted(data_api_exposure(exposed_database)) == sorted(
-        [
-            DataApiExposure("anon", "table", "later_table", owner),
-            DataApiExposure("anon", "function", "later_definer()", owner),
-            DataApiExposure("authenticated", "function", "later_definer()", owner),
-            DataApiExposure("anon", "table", "delegate_later", delegate),
-            DataApiExposure("authenticated", "table", "delegate_later", delegate),
         ]
     )
 
@@ -3546,7 +3581,6 @@ def test_lockdown_warns_about_defaults_for_every_schema(
         expected_warnings
     )
     assert _data_api_access(exposed_database) == []
-    assert data_api_exposure(exposed_database) == []
     with exposed_database.connect() as connection:
         assert connection.scalar(
             text(
@@ -3675,218 +3709,12 @@ def test_alembic_lifecycle_runs_on_a_locked_database(locked_database):
     command.upgrade(config, "head")
 
     assert verify_database_schema(locked_database) == _head()
-    assert data_api_exposure(locked_database) == []
+    assert _data_api_access(locked_database) == []
     with locked_database.connect() as connection:
         tables = _public_tables(connection)
         for table in MANAGED_TABLES:
             for statement in _table_statements(table, tables[table]).values():
                 assert _denied(connection, "anon", statement)
-
-
-def test_startup_check_reports_every_privilege_on_every_kind_of_relation(
-    locked_database, owner
-):
-    relations = {
-        UNMANAGED_TABLE: "table",
-        PARTITIONED_TABLE: "table",
-        VIEW: "view",
-        MATERIALIZED_VIEW: "materialized view",
-        FOREIGN_TABLE: "foreign table",
-    }
-    with locked_database.connect() as connection:
-        table_privileges = sorted(_privilege_types(connection, "r"))
-        assert data_api_exposure(connection) == []
-        for relation, kind in relations.items():
-            column = connection.scalar(
-                text(
-                    "SELECT min(attname::text) FROM pg_attribute "
-                    "WHERE attrelid = CAST(:relation AS regclass) AND attnum > 0"
-                ),
-                {"relation": f"public.{relation}"},
-            )
-            grants = [
-                f"GRANT {privilege} ON public.{relation} TO {{grantee}}"
-                for privilege in table_privileges
-            ] + [
-                f"GRANT {privilege} ({column}) ON public.{relation} TO {{grantee}}"
-                for privilege in COLUMN_PRIVILEGES
-            ]
-            for grantee in (*DATA_API_ROLES, "PUBLIC"):
-                reached = DATA_API_ROLES if grantee == "PUBLIC" else (grantee,)
-                for grant in grants:
-                    statement = grant.format(grantee=grantee)
-                    savepoint = connection.begin_nested()
-                    try:
-                        connection.execute(text(statement))
-                        assert data_api_exposure(connection) == [
-                            DataApiExposure(role, kind, relation, owner)
-                            for role in reached
-                        ], statement
-                    finally:
-                        savepoint.rollback()
-        assert data_api_exposure(connection) == []
-
-
-def test_startup_check_reports_definer_routines_either_role_can_execute(
-    locked_database, superuser, owner
-):
-    _run_sql(
-        locked_database,
-        """
-        CREATE FUNCTION later_invoker() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
-        CREATE FUNCTION later_definer() RETURNS int LANGUAGE sql
-          SECURITY DEFINER AS $$ SELECT 1 $$;
-        CREATE PROCEDURE later_procedure() LANGUAGE plpgsql
-          SECURITY DEFINER AS $$ BEGIN END $$;
-        REVOKE ALL ON ROUTINE later_invoker(), later_definer(), later_procedure()
-          FROM PUBLIC;
-        """,
-    )
-    # A definer function that belongs to an extension doesn't count, even
-    # with PUBLIC holding EXECUTE.
-    _run_sql(
-        superuser,
-        """
-        CREATE FUNCTION public.extension_definer() RETURNS int LANGUAGE sql
-          SECURITY DEFINER AS $$ SELECT 1 $$;
-        ALTER EXTENSION plpgsql ADD FUNCTION public.extension_definer();
-        """,
-    )
-    with superuser.connect() as connection:
-        assert connection.scalar(
-            text("SELECT has_function_privilege('anon', 'public.extension_definer()', 'EXECUTE')")
-        )
-    assert data_api_exposure(locked_database) == []
-
-    reported = {"later_definer()": "function", "later_procedure()": "procedure"}
-    with locked_database.connect() as connection:
-        for grantee in (*DATA_API_ROLES, "PUBLIC"):
-            reached = DATA_API_ROLES if grantee == "PUBLIC" else (grantee,)
-            for routine in ("later_invoker()", *reported):
-                savepoint = connection.begin_nested()
-                try:
-                    connection.execute(
-                        text(f"GRANT EXECUTE ON ROUTINE public.{routine} TO {grantee}")
-                    )
-                    expected = [
-                        DataApiExposure(role, reported[routine], routine, owner)
-                        for role in reached
-                        if routine in reported
-                    ]
-                    assert data_api_exposure(connection) == expected, (grantee, routine)
-                finally:
-                    savepoint.rollback()
-
-
-# Runtime roles for the backend, by the attributes the startup check reads.
-LAYOUTS: dict[str, str | None] = {
-    # The layout a missing check let through: the role owns alembic_version,
-    # so it reads the revision, but not the tables it serves.
-    "owns_alembic_version_only": "NOSUPERUSER NOBYPASSRLS",
-    "owns_nothing": "NOSUPERUSER NOBYPASSRLS",
-    "noinherit_member_of_owner": "NOSUPERUSER NOBYPASSRLS NOINHERIT IN ROLE {owner}",
-    "inherit_member_of_owner": "NOSUPERUSER NOBYPASSRLS INHERIT IN ROLE {owner}",
-    "bypassrls_without_ownership": "NOSUPERUSER BYPASSRLS",
-    "superuser": None,
-}
-
-
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_startup_check_names_the_tables_row_level_security_hides(
-    locked_database, superuser, server_roles, owner, layout
-):
-    attributes = LAYOUTS[layout]
-    runtime = None
-    if attributes is not None:
-        runtime = server_roles("runtime", attributes.format(owner=f'"{owner}"'))
-        _run_sql(
-            superuser,
-            f"""
-            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public
-              TO "{runtime}";
-            GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO "{runtime}";
-            """,
-        )
-    if layout == "owns_alembic_version_only":
-        _run_sql(superuser, f'ALTER TABLE public.alembic_version OWNER TO "{runtime}"')
-
-    with superuser.connect() as connection:
-        protected = set(
-            connection.scalars(
-                text(
-                    "SELECT relname::text FROM pg_class "
-                    "WHERE relnamespace = 'public'::regnamespace "
-                    "AND relkind IN ('r', 'p') AND relrowsecurity"
-                )
-            )
-        )
-        rows = {
-            table: connection.scalar(text(f'SELECT count(*) FROM public."{table}"'))
-            for table in protected
-        }
-    assert protected == ALL_TABLES
-
-    expected = {
-        "owns_alembic_version_only": protected - {"alembic_version"},
-        "owns_nothing": protected,
-        "noinherit_member_of_owner": protected,
-        "inherit_member_of_owner": set(),
-        "bypassrls_without_ownership": set(),
-        "superuser": set(),
-    }[layout]
-    assert superuser.url.database is not None
-    runtime_engine = _engine(superuser.url.database, runtime)
-    try:
-        assert sorted(row_security_gaps(runtime_engine)) == sorted(
-            RowSecurityGap(table, owner, False) for table in expected
-        )
-        with runtime_engine.connect() as connection:
-            visible = {
-                table: connection.scalar(text(f'SELECT count(*) FROM public."{table}"'))
-                for table in protected
-            }
-        # The check names exactly the tables whose rows this role can't see.
-        populated = {table for table, count in rows.items() if count}
-        assert len(populated) >= 5
-        assert {table for table in populated if visible[table] < rows[table]} == (
-            expected & populated
-        )
-
-        if expected:
-            with pytest.raises(
-                DatabaseSchemaError, match="Row-level security applies to the backend"
-            ) as raised:
-                verify_database_schema(runtime_engine)
-            for table in expected:
-                assert f"{table} (owner {owner})" in str(raised.value)
-        else:
-            assert verify_database_schema(runtime_engine) == _head()
-    finally:
-        runtime_engine.dispose()
-
-
-@pytest.mark.parametrize(
-    "owner_bypasses_rls", [True, False], ids=["bypassrls", "nobypassrls"]
-)
-def test_forced_row_level_security_hides_rows_only_from_an_owner_without_bypassrls(
-    locked_database, owner, owner_bypasses_rls
-):
-    _run_sql(locked_database, "ALTER TABLE public.chat_conversations FORCE ROW LEVEL SECURITY")
-    with locked_database.connect() as connection:
-        visible = connection.scalar(text("SELECT count(*) FROM public.chat_conversations"))
-    if owner_bypasses_rls:
-        assert visible == 1
-        assert row_security_gaps(locked_database) == []
-        assert verify_database_schema(locked_database) == _head()
-    else:
-        assert visible == 0
-        assert row_security_gaps(locked_database) == [
-            RowSecurityGap("chat_conversations", owner, True)
-        ]
-        with pytest.raises(
-            DatabaseSchemaError, match=rf"chat_conversations \(owner {owner}, forced\)"
-        ):
-            verify_database_schema(locked_database)
 
 
 def test_lockdown_and_startup_check_read_no_application_rows(locked_database):
@@ -3939,121 +3767,6 @@ def test_lockdown_asks_postgrest_to_reload_its_schema(exposed_database):
         ]
     finally:
         listener.close()
-
-
-def test_preview_schema_stays_outside_the_data_api(monkeypatch, exposed_database, owner):
-    schema = "uk_chat_pr_900002"
-    monkeypatch.setenv("DATABASE_SCHEMA", schema)
-    _run_sql(exposed_database, f"CREATE SCHEMA {schema}")
-    command.upgrade(Config(str(ALEMBIC_CONFIG)), "head")
-    _run_sql(
-        exposed_database,
-        f"""
-        CREATE FUNCTION {schema}.preview_definer() RETURNS int LANGUAGE sql
-          SECURITY DEFINER AS $$ SELECT 1 $$;
-        """,
-    )
-
-    engine = namespaced_engine(
-        exposed_database.url.render_as_string(hide_password=False),
-        schema,
-    )
-    try:
-        assert data_api_exposure(engine) == []
-        assert verify_database_schema(engine) == _head()
-
-        # Grants reach nothing until the role can use the schema.
-        _run_sql(
-            exposed_database,
-            f"GRANT SELECT ON {schema}.chat_conversations TO anon",
-        )
-        assert data_api_exposure(engine) == []
-        _run_sql(exposed_database, f"GRANT USAGE ON SCHEMA {schema} TO anon")
-        assert data_api_exposure(engine) == [
-            DataApiExposure("anon", "table", "chat_conversations", owner),
-            DataApiExposure("anon", "function", "preview_definer()", owner),
-        ]
-        with pytest.raises(DatabaseSchemaError) as raised:
-            verify_database_schema(engine)
-        assert f"Revoke the grants in schema {schema!r}" in str(raised.value)
-        assert LOCKDOWN_MIGRATION not in str(raised.value)
-        _run_sql(
-            exposed_database,
-            f"""
-            REVOKE USAGE ON SCHEMA {schema} FROM anon;
-            REVOKE SELECT ON {schema}.chat_conversations FROM anon;
-            """,
-        )
-    finally:
-        engine.dispose()
-    with exposed_database.connect() as connection:
-        assert _denied(connection, "anon", f"SELECT * FROM {schema}.chat_conversations")
-
-
-@pytest.mark.parametrize("problem", ["exposure", "row-security"])
-@pytest.mark.parametrize("owner_bypasses_rls", [False])
-def test_startup_follows_table_resolution_past_empty_role_schema(
-    locked_database, owner, problem
-):
-    _run_sql(locked_database, f'CREATE SCHEMA "{owner}"')
-    if problem == "exposure":
-        _run_sql(locked_database, "GRANT SELECT ON public.chat_conversations TO anon")
-        expected_error = "The Supabase Data API can reach anon on table chat_conversations"
-    else:
-        _run_sql(
-            locked_database,
-            "ALTER TABLE public.chat_conversations FORCE ROW LEVEL SECURITY",
-        )
-        expected_error = "Row-level security applies to the backend's database role"
-
-    with locked_database.connect() as connection:
-        assert connection.scalar(text("SELECT current_schema()")) == owner
-        assert connection.scalar(
-            text("SELECT to_regclass('chat_conversations') = 'public.chat_conversations'::regclass")
-        )
-    with pytest.raises(DatabaseSchemaError, match=expected_error):
-        verify_database_schema(locked_database)
-
-
-def test_startup_reports_grants_in_each_resolved_schema(locked_database, owner):
-    _run_sql(
-        locked_database,
-        f"""
-        CREATE SCHEMA "{owner}";
-        ALTER TABLE public.chat_conversations SET SCHEMA "{owner}";
-        GRANT USAGE ON SCHEMA "{owner}" TO anon;
-        GRANT SELECT ON "{owner}".chat_conversations TO anon;
-        GRANT SELECT ON public.conversation_contexts TO anon;
-        """,
-    )
-    with pytest.raises(DatabaseSchemaError) as raised:
-        verify_database_schema(locked_database)
-    message = str(raised.value)
-    assert "anon on table chat_conversations" in message
-    assert "anon on table conversation_contexts" in message
-    assert f"Revoke the grants in schema {owner!r}" in message
-    assert LOCKDOWN_MIGRATION in message
-
-
-def test_startup_check_passes_without_data_api_roles(server_lock):
-    del server_lock
-    with _temporary_database() as name:
-        engine = _engine(name)
-        try:
-            with engine.connect() as connection:
-                existing = connection.scalar(
-                    text(
-                        "SELECT count(*) FROM pg_roles "
-                        "WHERE rolname IN ('anon', 'authenticated')"
-                    )
-                )
-            if existing:
-                pytest.skip("This PostgreSQL server already has Supabase's roles")
-            _run_sql(engine, "CREATE TABLE plain_table (id int PRIMARY KEY)")
-            assert data_api_exposure(engine) == []
-            assert row_security_gaps(engine) == []
-        finally:
-            engine.dispose()
 
 
 def test_tests_that_create_roles_take_turns_on_the_server(data_api_roles):

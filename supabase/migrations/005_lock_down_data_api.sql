@@ -7,8 +7,7 @@
 -- security. So does a table's owner, unless the table has FORCE ROW LEVEL
 -- SECURITY and the owner lacks BYPASSRLS; this file leaves that setting
 -- as it finds it. The backend's role must own the tables, inherit their owner's
--- privileges, or have BYPASSRLS. The backend refuses to start when row-level
--- security applies to its role on a table in its schema.
+-- privileges, or have BYPASSRLS.
 --
 -- This file revokes what PUBLIC, anon and authenticated hold here, including on
 -- the billing tables. The "Users read own" policies in 001_billing.sql
@@ -62,7 +61,9 @@
 -- when they give anon and authenticated nothing, each ahead of the membership it
 -- depends on: run the statements in the printed order. To keep a role in one of
 -- those memberships, grant it again as another role first. Where an ADMIN OPTION
--- comes only through a loop of grants, PostgreSQL refuses every plain REVOKE.
+-- comes only through a loop of grants, PostgreSQL refuses to take a role's last
+-- ADMIN OPTION in the loop while a membership that role granted stands, so
+-- plain revokes can't close the loop.
 -- There the file gives a CASCADE statement for each membership that earlier
 -- statements leave standing, and the warnings name every membership each CASCADE
 -- removes. The file never revokes a membership itself: memberships reach every
@@ -74,12 +75,11 @@
 -- to a role whose privileges it holds, and grants anon or authenticated
 -- anything, or grants PUBLIC anything on tables or sequences.
 --
--- Rerun it after a revision adds a table or a function. The running role's
--- defaults in public give a new table no grant for either role, and the rerun
--- turns on its row-level security. Until the rerun, PUBLIC can call a new
--- function, because PostgreSQL can't revoke that default for one schema, and
--- the backend refuses to start if either role can execute a SECURITY DEFINER
--- function in the schema that belongs to no extension.
+-- Rerun 005 after an Alembic upgrade and after any new table, view, materialized
+-- view, sequence, routine or grant in public. The running role's global default
+-- no longer grants PUBLIC EXECUTE on new routines. Routines created by another
+-- role still get PostgreSQL's default PUBLIC EXECUTE unless that role's own
+-- default privileges remove it.
 --
 -- If the file waits more than 5 seconds for a lock, it stops and changes
 -- nothing; run it again. It takes an exclusive lock only to turn on a table's
@@ -138,6 +138,8 @@ $body$;
   warning_prefix text;
   warning_suffix text;
   roles_needing_usage oid[];
+  signature_schemas oid[];
+  inaccessible_schemas text;
 begin
   select n.oid, not exists (
       select from aclexplode(n.nspacl) as x
@@ -194,6 +196,31 @@ begin
       raise warning 'skipped % (owner %): the running role does not own it',
         object.name, object.owner;
       continue;
+    end if;
+
+    if object.relkind is null then
+      -- PROCEDURE prints all argument modes, including OUT. FUNCTION prints
+      -- only the input types, so a function's output types are irrelevant here.
+      select array_agg(distinct t.typnamespace)
+      into signature_schemas
+      from pg_proc as p
+      cross join lateral unnest(
+        case when p.prokind = 'p' then coalesce(p.proallargtypes, p.proargtypes::oid[])
+          else p.proargtypes::oid[]
+        end
+      ) as arg(type_oid)
+      join pg_type as t on t.oid = arg.type_oid
+      where p.oid = object.oid;
+
+      select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
+      into inaccessible_schemas
+      from pg_namespace as n
+      where n.oid = any(signature_schemas) and not has_schema_privilege(n.oid, 'USAGE');
+      if inaccessible_schemas is not null then
+        raise warning 'skipped %: the running role lacks USAGE on argument type schemas %. Rerun 005 as a role that can alter the routine and has USAGE on those schemas.',
+          object.name, inaccessible_schemas;
+        continue;
+      end if;
     end if;
 
     warning_prefix := case when object.relkind is null then recovery_begin || ' ' else '' end;
@@ -341,6 +368,19 @@ begin
         raise warning '% granted % % on %, and this run kept it. The grantor is now a superuser, so PostgreSQL attributes its revokes to the object owner. Resolve this historical grant during role maintenance.',
           kept.grantor, kept.grantee, kept.privileges, object.name;
         continue;
+      end if;
+
+      if object.relkind is null then
+        select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
+        into inaccessible_schemas
+        from pg_namespace as n
+        where n.oid = any(signature_schemas)
+          and not has_schema_privilege(kept.grantor_oid, n.oid, 'USAGE');
+        if inaccessible_schemas is not null then
+          raise warning '% granted % % on %, and this run kept it. The grantor lacks USAGE on argument type schemas %. Resolve this grant manually.',
+            kept.grantor, kept.grantee, kept.privileges, object.name, inaccessible_schemas;
+          continue;
+        end if;
       end if;
 
       -- A grant can outlive its grantor's USAGE on the schema. The same can
@@ -648,7 +688,7 @@ begin
             membership.member_name, membership.grantor),
           array[cardinality(added)]);
       end loop;
-      raise warning '% holds % through a membership that % granted. The ADMIN OPTION of % on that role comes only through a loop of grants, so PostgreSQL refuses a plain revoke inside the loop. Memberships apply to every database on the server, so this run kept it. %. The statement uses CASCADE, so it also revokes the memberships granted by each role it leaves with no ADMIN OPTION on that role, and later warnings name each of them; revoke it with: %',
+      raise warning '% holds % through a membership that % granted. The ADMIN OPTION of % on that role comes only through a loop of grants, and plain revokes can''t close that loop. Memberships apply to every database on the server, so this run kept it. %. The statement uses CASCADE, so it also revokes the memberships granted by each role it leaves with no ADMIN OPTION on that role, and later warnings name each of them; revoke it with: %',
         quote_ident(membership.member_name), quote_ident(membership.role_name),
         membership.grantor, membership.grantor, runner, statement || ' cascade;';
     elsif membership.inherited then
@@ -665,11 +705,14 @@ begin
 end
 $$;
 
--- A revoke from public here undoes only a default grant for this schema. The
--- EXECUTE that PostgreSQL gives PUBLIC on every new function stays.
+-- The schema-scoped revokes remove defaults for public only. The global
+-- routine revoke removes built-in PUBLIC EXECUTE for future routines the
+-- running role creates in every schema. Other roles need explicit EXECUTE
+-- on those routines, including roles whose row-level security policies call them.
 alter default privileges in schema public revoke all on tables from public, anon, authenticated;
 alter default privileges in schema public revoke all on sequences from public, anon, authenticated;
 alter default privileges in schema public revoke all on routines from public, anon, authenticated;
+alter default privileges revoke execute on functions from public;
 
 -- PostgreSQL adds a schema's defaults to the defaults for every schema, so the
 -- revokes above can't remove a grant that a default for every schema makes.

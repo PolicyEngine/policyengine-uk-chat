@@ -25,24 +25,26 @@ Do not introduce a second schema mutation path. Application startup must not
 call `SQLModel.metadata.create_all`, run `ALTER TABLE`, or create indexes.
 Temporary databases owned by unit tests may use `create_all` as fixture setup.
 
-## Data API access
+## PostgreSQL privileges in public
 
-Supabase exposes `public` through the Data API by default. Grants on new
-objects depend on the project's Data API settings and the object creator's
-default privileges. Existing objects retain their grants when defaults change.
+PostgREST serves only its configured schemas. PostgreSQL grants on new
+objects depend on the object creator's default privileges. Existing objects
+retain their grants when defaults change.
 See [Supabase's Data API privilege guide](https://supabase.com/docs/guides/api/securing-your-api#default-privileges).
 The backend connects directly, billing uses the service role, and the frontend
 uses Supabase for auth only.
 
-`supabase/migrations/005_lock_down_data_api.sql` restricts object grants in
-`public` for both roles.
-Run it through `psql` after `alembic upgrade head`, as the role that owns the
-tables. Capture standard error to see the warnings and recovery SQL. It
-changes every object the running role owns, directly or
-through a role it inherits, and skips any other object with a warning that
-names the object and its owner. It turns on row-level security for each table
-it changes and revokes what PUBLIC, `anon` and `authenticated` hold on each
-object it changes.
+`supabase/migrations/005_lock_down_data_api.sql` restricts object grants to
+PUBLIC, `anon` and `authenticated`. 005 operates on existing objects in
+`public` only and leaves schema `USAGE` grants in place. It enables row-level
+security on tables whose owner's privileges the running role holds.
+It warns about objects whose owners' privileges the running role lacks, and
+about routines whose argument type schemas it cannot use.
+The production and preview workflows pass the same URL as `DATABASE_URL` and
+`ALEMBIC_DATABASE_URL`. Run 005 as that role so its default grants apply to
+objects Alembic creates. Rerun 005 after every Alembic upgrade in the same
+release step before the backend deploys. With `psql`, read stderr for the
+warnings and recovery SQL.
 
 PostgreSQL records a grantor with each grant. Each REVOKE acts as one role and
 removes only the grants with that role as grantor. For that role, PostgreSQL
@@ -63,7 +65,9 @@ set role <grantor>; revoke <privileges> on <object> from <grantee>; reset role;
 ```
 
 Printed routine revokes set a local search path so the argument types resolve
-to the same overload that 005 inspected.
+to the same overload that 005 inspected. If the original grantor lacks
+`USAGE` on a schema named by a signature type, 005 identifies that grant for
+manual recovery.
 
 A column grant's statement lists the column after the privilege; a direct
 table-level option also authorizes a column revoke. Otherwise, 005 prints one
@@ -88,9 +92,7 @@ case. If `PUBLIC` lacks `USAGE` on the schema, the session also needs to
 `SET ROLE` to the schema owner to grant the temporary role access. The
 transaction drops the role after restoring the column grants.
 If a downstream grant still depends on a temporary option, the restore fails
-with SQLSTATE 2BP01 and PostgreSQL rolls back the whole transaction. The startup
-check below reports any table, view or SECURITY DEFINER routine the remaining
-grants leave open.
+with SQLSTATE 2BP01 and PostgreSQL rolls back the whole transaction.
 
 Without CASCADE, PostgreSQL refuses to revoke a privilege from a role that has
 granted it on through its grant option. When `anon` or `authenticated` has done
@@ -116,9 +118,11 @@ last ADMIN OPTION while a membership that role granted stands, so 005 prints
 those memberships too, even when they give `anon` and `authenticated` nothing,
 each ahead of the membership it depends on. To keep a role in one of those
 memberships, grant it again as another role first. Where an ADMIN OPTION comes
-only through a loop of grants, PostgreSQL refuses every plain revoke. There 005
-gives a `CASCADE` statement for each membership that earlier statements leave
-standing, and the warnings name every membership each `CASCADE` removes. Run
+only through a loop of grants, PostgreSQL refuses to take a role's last ADMIN
+OPTION in the loop while a membership that role granted stands, so plain
+revokes can't close the loop. There 005 gives a `CASCADE` statement for each
+membership that earlier statements leave standing, and the warnings name every
+membership each `CASCADE` removes. Run
 the statements in the printed order, after checking each membership's purpose:
 removing it affects every database on the server. 005 never revokes memberships
 itself.
@@ -131,17 +135,15 @@ plus UPDATE on `user_credits`. The "Users read own" policies on both tables
 stay, so unless another policy admits `anon` or `authenticated`, a SELECT grant
 someone adds back still reaches only the signed-in user's rows.
 
-Rerun 005 after a revision that adds a table or a function. The running role's
-default privileges in `public` give a new table no grant for either role, and
-the rerun turns on its row-level security. Until the rerun, other roles'
-default privileges and default privileges for every schema still reach new
-objects in `public`. 005 warns about each default for every schema that belongs
-to the running role, or to a role whose privileges it holds, and grants `anon`
-or `authenticated` anything, or grants PUBLIC anything on tables or sequences.
-The startup check reports the tables, views and SECURITY DEFINER routines those
-defaults open. PUBLIC can also call a new function until then: PostgreSQL
-grants EXECUTE on each new function to PUBLIC, and revoking a default privilege
-for one schema can't remove that grant.
+Rerun 005 after any new table, view, materialized view, sequence, routine, or
+grant in `public`. Other creators keep their own default privileges. 005 warns
+about global defaults of the running role or roles whose privileges it holds
+that grant `anon` or `authenticated` anything, or grant PUBLIC any table or
+sequence privilege. The running role's global routine default removes the
+built-in PUBLIC EXECUTE for its new routines in every schema. Routines created
+by another role still get PUBLIC EXECUTE unless that role's defaults remove
+it. Grant EXECUTE explicitly to roles that should call the running role's new
+routines, including roles served by row-level security policies that call them.
 
 005 waits at most 5 seconds for each lock. If a long query holds a table past
 that, 005 stops and changes nothing, so run it again. It takes an exclusive
@@ -149,27 +151,8 @@ lock only to turn on row-level security or drop one of those two billing
 policies, so a rerun locks only a table that still lacks row-level security or
 still has one of them.
 
-`verify_database_schema` refuses to start the backend when any of these holds:
-
-- Row-level security applies to the backend's role. A table has
-  row-level security and either forces it or belongs to a role whose
-  privileges the backend's role doesn't hold, and the backend's role lacks both
-  superuser status and BYPASSRLS.
-- The database's Alembic revision differs from the repository head.
-- `anon` or `authenticated` can use the backend's schema and holds any
-  privilege on a table, view, materialized view or foreign table in it, or on
-  one of its columns, directly, through PUBLIC or through role inheritance.
-- Either role can use that schema and execute a SECURITY DEFINER function or
-  procedure in it that belongs to no extension.
-
-The check reads catalogs and the Alembic revision, never application rows.
-If it reports exposure in a preview or another non-`public` schema, correct
-the grants in that schema. 005 operates on objects in `public` only.
-With no explicit `DATABASE_SCHEMA`, startup checks the schemas containing the
-application tables and Alembic version table resolved by the connection's search
-path.
 Serving a table through the Data API takes a new Supabase migration with an
-explicit policy and a matching change to that check.
+explicit policy.
 
 ## Revision creation
 
@@ -198,8 +181,8 @@ application. They may refer to the same database locally. Deployed migration
 credentials may hold schema-change permissions that the runtime credential
 lacks, but the runtime role must still own the tables, inherit their owner's
 privileges, or have BYPASSRLS, and a table that forces row-level security needs
-BYPASSRLS or a superuser. Otherwise row-level security hides the tables' rows
-from it, and the backend refuses to start. Never commit or print either
+BYPASSRLS or a superuser. Otherwise row-level security can hide the tables'
+rows from it. Never commit or print either
 credential.
 
 ## Verification
