@@ -38,12 +38,18 @@ unless their defaults remove it. New routines created by the running role
 need explicit EXECUTE for other roles, including roles served by row-level
 security policies that call them.
 
-Run the following statement as the same role to undo the global routine
-default change alone.
+Run the following statement as the same role, in the same database, to undo
+the global routine default change alone.
 
 ```sql
 alter default privileges grant execute on functions to public;
 ```
+
+It restores PostgreSQL's built-in default only if that role's defaults gave
+PUBLIC EXECUTE on new routines before 005 ran. If the role had already
+revoked it, the statement adds a grant the role's defaults didn't have.
+Running 005 as another role, such as a recovery role, removes that role's
+default too; undo it as that role.
 
 ## Manual recovery
 
