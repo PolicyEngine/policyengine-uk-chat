@@ -50,9 +50,12 @@ alter default privileges grant execute on functions to public;
 - If the running role lacks `USAGE` on a routine's argument type schema, it
   skips that routine. Rerun 005 as a role that can alter the routine and
   holds `USAGE` on its argument type schemas.
-- If the original grantor lacks `USAGE` on a routine's argument type schema,
-  the remaining grant needs manual recovery.
-- Only input argument types count in both cases. A procedure's `OUT`
+- If the original grantor lacks `USAGE` on a routine's argument type schema
+  other than `public`, the remaining grant needs manual recovery. So does a
+  grant whose revoke needs a grant option from the routine's owner, when the
+  owner lacks that `USAGE`. Printed recovery adds any missing `USAGE` on
+  `public` itself.
+- Only input argument types count in these cases. A procedure's `OUT`
   arguments don't, because PostgreSQL doesn't look up their types when it
   resolves the routine's name.
 - Historical grants from promoted non-owner superusers need manual recovery

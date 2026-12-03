@@ -1204,6 +1204,97 @@ def test_recovery_covers_a_kept_grant_on_a_procedure_with_a_hidden_out_type(
     assert _data_api_access(exposed_database) == []
 
 
+def test_recovery_adds_public_usage_for_a_routine_with_a_public_argument_type(
+    exposed_database, superuser, server_roles, owner
+):
+    """The grantor lacks USAGE on public, where the argument type lives.
+
+    Printed recovery adds that USAGE for the revoke, so 005 prints it rather
+    than leaving the grant for manual recovery.
+    """
+    grantor = server_roles("grantor", "NOSUPERUSER")
+    _run_sql(
+        superuser,
+        f"""
+        CREATE DOMAIN public.shown AS integer;
+        ALTER DOMAIN public.shown OWNER TO "{owner}";
+        CREATE FUNCTION public.f(public.shown) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        ALTER FUNCTION public.f(public.shown) OWNER TO "{owner}";
+        SET ROLE "{owner}";
+        GRANT EXECUTE ON FUNCTION public.f(public.shown) TO "{grantor}" WITH GRANT OPTION;
+        """,
+    )
+    _run_as_session_role(
+        superuser, grantor, "GRANT EXECUTE ON FUNCTION public.f(public.shown) TO anon;"
+    )
+    _run_sql(superuser, "REVOKE USAGE ON SCHEMA public FROM PUBLIC;")
+    usage = text("SELECT has_schema_privilege(:role, 'public', 'USAGE')")
+    with superuser.connect() as connection:
+        assert connection.scalar(usage, {"role": owner})
+        assert not connection.scalar(usage, {"role": grantor})
+
+    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert f"{grantor} granted anon EXECUTE on public.f(public.shown)" in warning
+    assert "lacks USAGE" not in warning
+    assert _data_api_grants(superuser) == {
+        Grant("public.f(public.shown)", None, "anon", grantor, "EXECUTE")
+    }
+    assert _warnings(_run_sql(superuser, _statement(warning))) == []
+    assert _data_api_grants(superuser) == set()
+    assert _data_api_access(exposed_database) == []
+    with superuser.connect() as connection:
+        assert not connection.scalar(usage, {"role": grantor})
+
+
+def test_lockdown_reports_manual_recovery_when_owner_cannot_name_signature_type(
+    exposed_database, superuser, server_roles, owner
+):
+    """The grantor inherits the routine owner's role and has lost its own option.
+
+    PostgreSQL lets the owner revoke that option without CASCADE, since the
+    grantor still holds it through the owner. Revoking the grantor's grant then
+    needs a grant option from the owner, which can't name the routine's
+    argument type. So 005 prints no SQL and names the owner.
+    """
+    routine_owner = server_roles("routine_owner", "NOSUPERUSER")
+    grantor = server_roles("grantor", f'NOSUPERUSER INHERIT IN ROLE "{routine_owner}"')
+    _run_sql(
+        superuser,
+        f"""
+        GRANT "{routine_owner}" TO "{owner}";
+        CREATE SCHEMA hidden;
+        CREATE DOMAIN hidden.t AS integer;
+        GRANT USAGE ON SCHEMA hidden TO "{owner}", "{grantor}";
+        CREATE FUNCTION public.f(hidden.t) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        ALTER FUNCTION public.f(hidden.t) OWNER TO "{routine_owner}";
+        REVOKE ALL ON FUNCTION public.f(hidden.t) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO "{grantor}" WITH GRANT OPTION;
+        """,
+    )
+    _run_as_session_role(
+        superuser, grantor, "GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO anon;"
+    )
+    _run_sql(
+        superuser,
+        f'REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION public.f(hidden.t) FROM "{grantor}";',
+    )
+    usage = text("SELECT has_schema_privilege(:role, 'hidden', 'USAGE')")
+    with superuser.connect() as connection:
+        assert connection.scalar(usage, {"role": owner})
+        assert connection.scalar(usage, {"role": grantor})
+        assert not connection.scalar(usage, {"role": routine_owner})
+
+    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert warning == (
+        f"WARNING:  {grantor} granted anon EXECUTE on public.f(hidden.t), and this run "
+        f"kept it. Revoking it needs a grant option from the owner {routine_owner}, "
+        "which lacks USAGE on argument type schemas hidden. Resolve this grant manually."
+    )
+    assert _data_api_grants(superuser) == {
+        Grant("public.f(hidden.t)", None, "anon", grantor, "EXECUTE")
+    }
+
+
 @pytest.mark.parametrize("recovery", ["direct", "temporary", "cascade"])
 def test_recovery_resolves_builtin_routine_argument_types(
     exposed_database, superuser, server_roles, owner, recovery

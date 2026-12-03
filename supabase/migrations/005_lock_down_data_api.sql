@@ -370,15 +370,34 @@ begin
       end if;
 
       if object.relkind is null then
+        -- The printed SQL names the routine as the grantor, and also as the
+        -- owner when it supplies a missing grant option. Each of those roles
+        -- needs USAGE on the schema of every type in that name. For public,
+        -- the recovery below adds USAGE for both roles, so it isn't checked
+        -- here. Where a role lacks USAGE on another such schema, print no SQL.
         select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
         into inaccessible_schemas
         from pg_namespace as n
         where n.oid = any(signature_schemas)
+          and n.oid <> public_schema.oid
           and not has_schema_privilege(kept.grantor_oid, n.oid, 'USAGE');
         if inaccessible_schemas is not null then
           raise warning '% granted % % on %, and this run kept it. The grantor lacks USAGE on argument type schemas %. Resolve this grant manually.',
             kept.grantor, kept.grantee, kept.privileges, object.name, inaccessible_schemas;
           continue;
+        end if;
+        if kept.needs_transaction then
+          select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
+          into inaccessible_schemas
+          from pg_namespace as n
+          where n.oid = any(signature_schemas)
+            and n.oid <> public_schema.oid
+            and not has_schema_privilege(object.owner::oid, n.oid, 'USAGE');
+          if inaccessible_schemas is not null then
+            raise warning '% granted % % on %, and this run kept it. Revoking it needs a grant option from the owner %, which lacks USAGE on argument type schemas %. Resolve this grant manually.',
+              kept.grantor, kept.grantee, kept.privileges, object.name, object.owner, inaccessible_schemas;
+            continue;
+          end if;
         end if;
       end if;
 
