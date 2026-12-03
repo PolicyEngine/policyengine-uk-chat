@@ -199,16 +199,15 @@ begin
     end if;
 
     if object.relkind is null then
-      -- PROCEDURE prints all argument modes, including OUT. FUNCTION prints
-      -- only the input types, so a function's output types are irrelevant here.
+      -- Check the types PostgreSQL looks up in the name above: the input types
+      -- in proargtypes. A FUNCTION's name lists only those. A PROCEDURE's name
+      -- also lists its OUT arguments, with their mode, and lookup skips them,
+      -- so their schemas need no USAGE. An array type always sits in its
+      -- element type's schema, so the array's schema covers the element's.
       select array_agg(distinct t.typnamespace)
       into signature_schemas
       from pg_proc as p
-      cross join lateral unnest(
-        case when p.prokind = 'p' then coalesce(p.proallargtypes, p.proargtypes::oid[])
-          else p.proargtypes::oid[]
-        end
-      ) as arg(type_oid)
+      cross join lateral unnest(p.proargtypes::oid[]) as arg(type_oid)
       join pg_type as t on t.oid = arg.type_oid
       where p.oid = object.oid;
 

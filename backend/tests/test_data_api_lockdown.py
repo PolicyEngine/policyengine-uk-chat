@@ -1112,6 +1112,98 @@ def test_lockdown_reports_manual_recovery_when_grantor_cannot_name_signature_typ
     }
 
 
+def test_lockdown_skips_a_procedure_only_for_a_hidden_input_type(
+    exposed_database, superuser, owner
+):
+    _run_sql(
+        superuser,
+        f"""
+        CREATE SCHEMA hidden;
+        CREATE DOMAIN hidden.t AS integer;
+        CREATE PROCEDURE public.out_only(IN n integer, OUT value hidden.t)
+          LANGUAGE plpgsql AS 'BEGIN value := n; END';
+        CREATE PROCEDURE public.in_arg(IN value hidden.t)
+          LANGUAGE plpgsql AS 'BEGIN NULL; END';
+        CREATE PROCEDURE public.inout_arg(INOUT value hidden.t)
+          LANGUAGE plpgsql AS 'BEGIN NULL; END';
+        CREATE PROCEDURE public.variadic_arg(VARIADIC value hidden.t[])
+          LANGUAGE plpgsql AS 'BEGIN NULL; END';
+        ALTER PROCEDURE public.out_only OWNER TO "{owner}";
+        ALTER PROCEDURE public.in_arg OWNER TO "{owner}";
+        ALTER PROCEDURE public.inout_arg OWNER TO "{owner}";
+        ALTER PROCEDURE public.variadic_arg OWNER TO "{owner}";
+        GRANT EXECUTE ON PROCEDURE public.out_only, public.in_arg, public.inout_arg,
+          public.variadic_arg TO anon, authenticated;
+        """,
+    )
+    skipped = {"in_arg(hidden.t)", "inout_arg(hidden.t)", "variadic_arg(hidden.t[])"}
+    procedure_acls = text(
+        "SELECT p.oid::regprocedure::text, p.proacl::text FROM pg_proc AS p"
+        " WHERE p.pronamespace = 'public'::regnamespace AND p.prokind = 'p'"
+    )
+    with superuser.connect() as connection:
+        assert not connection.scalar(
+            text("SELECT has_schema_privilege(:role, 'hidden', 'USAGE')"), {"role": owner}
+        )
+        before = dict(connection.execute(procedure_acls).all())
+    opened = {item.object for item in _data_api_access(exposed_database)}
+    assert skipped | {"out_only(integer)"} <= opened
+
+    warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    # The OUT argument's type is printed with its mode and never looked up, so
+    # the out_only procedure closes like any other.
+    names = [
+        "in_arg(IN value hidden.t)",
+        "inout_arg(INOUT value hidden.t)",
+        "variadic_arg(VARIADIC value hidden.t[])",
+    ]
+    assert len(warnings) == len(names)
+    for name in names:
+        (warning,) = [warning for warning in warnings if f"skipped public.{name}:" in warning]
+        assert "lacks USAGE on argument type schemas hidden" in warning
+        assert "revoke it with" not in warning
+    assert {item.object for item in _data_api_access(exposed_database)} == skipped
+    with superuser.connect() as connection:
+        after = dict(connection.execute(procedure_acls).all())
+    assert {name: after[name] for name in skipped} == {name: before[name] for name in skipped}
+
+
+def test_recovery_covers_a_kept_grant_on_a_procedure_with_a_hidden_out_type(
+    exposed_database, superuser, server_roles, owner
+):
+    grantor = server_roles("grantor", "NOSUPERUSER")
+    _run_sql(
+        superuser,
+        f"""
+        CREATE SCHEMA hidden;
+        CREATE DOMAIN hidden.t AS integer;
+        CREATE PROCEDURE public.out_only(IN n integer, OUT value hidden.t)
+          LANGUAGE plpgsql AS 'BEGIN value := n; END';
+        ALTER PROCEDURE public.out_only OWNER TO "{owner}";
+        SET ROLE "{owner}";
+        GRANT EXECUTE ON PROCEDURE public.out_only TO "{grantor}" WITH GRANT OPTION;
+        """,
+    )
+    _run_as_session_role(
+        superuser, grantor, "GRANT EXECUTE ON PROCEDURE public.out_only TO anon;"
+    )
+    with superuser.connect() as connection:
+        for role in (owner, grantor):
+            assert not connection.scalar(
+                text("SELECT has_schema_privilege(:role, 'hidden', 'USAGE')"), {"role": role}
+            )
+
+    target = "public.out_only(IN n integer, OUT value hidden.t)"
+    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
+    assert warning == _kept_warning("anon", "EXECUTE", "procedure", target, grantor)
+    assert _data_api_grants(superuser) == {
+        Grant("public.out_only(integer)", None, "anon", grantor, "EXECUTE")
+    }
+    assert _warnings(_run_sql(superuser, _statement(warning))) == []
+    assert _data_api_grants(superuser) == set()
+    assert _data_api_access(exposed_database) == []
+
+
 @pytest.mark.parametrize("recovery", ["direct", "temporary", "cascade"])
 def test_recovery_resolves_builtin_routine_argument_types(
     exposed_database, superuser, server_roles, owner, recovery
