@@ -398,6 +398,24 @@ def _run_sql(engine: Engine, statements: str | sql.Composable) -> list[str]:
         connection.close()
 
 
+def _run_sql_capture_error(
+    engine: Engine, statements: str | sql.Composable
+) -> tuple[InsufficientPrivilege, list[str]]:
+    """Run statements expected to raise InsufficientPrivilege, keeping prior notices."""
+    connection = engine.raw_connection()
+    try:
+        driver: Any = connection.driver_connection
+        driver.autocommit = True
+        driver.notices = deque()
+        cursor = connection.cursor()
+        with pytest.raises(InsufficientPrivilege) as exc_info:
+            cursor.execute(statements)
+        cursor.close()
+        return exc_info.value, [notice.strip() for notice in driver.notices]
+    finally:
+        connection.close()
+
+
 def _warnings(notices: list[str]) -> list[str]:
     return [notice for notice in notices if notice.startswith("WARNING:")]
 
@@ -1047,69 +1065,380 @@ def test_lockdown_closes_procedures_with_overlapping_argument_types(exposed_data
     _assert_lockdown_closed(exposed_database)
 
 
-def test_lockdown_skips_routine_when_runner_cannot_name_signature_type(
-    exposed_database, superuser, owner
+class RoutineSignatureCase(NamedTuple):
+    """One cell of role x schema x path for routine-signature resolution."""
+
+    case_id: str
+    role: str
+    schema: str
+    path: str
+    outcome: str
+    forced_acl: bool = False
+    grantor_lacks_public: bool = False
+
+
+ROUTINE_SIGNATURE_CASES = [
+    # role = runner
+    RoutineSignatureCase("runner-pg_catalog-direct-case_f", "runner", "pg_catalog", "direct", "abort_pg_catalog"),
+    RoutineSignatureCase("runner-pg_catalog-transaction", "runner", "pg_catalog", "transaction", "abort_pg_catalog"),
+    RoutineSignatureCase("runner-pg_catalog_keyword-direct", "runner", "pg_catalog_keyword", "direct", "abort_pg_catalog_skip"),
+    RoutineSignatureCase("runner-pg_catalog_keyword-transaction", "runner", "pg_catalog_keyword", "transaction", "abort_pg_catalog_skip"),
+    RoutineSignatureCase("runner-public-direct", "runner", "public", "direct", "skip_runner_public"),
+    RoutineSignatureCase("runner-public-transaction", "runner", "public", "transaction", "skip_runner_public"),
+    RoutineSignatureCase("runner-other_with_usage-direct", "runner", "other_with_usage", "direct", "recover"),
+    RoutineSignatureCase("runner-other_with_usage-transaction", "runner", "other_with_usage", "transaction", "recover"),
+    RoutineSignatureCase("runner-other_without_usage-direct", "runner", "other_without_usage", "direct", "skip"),
+    RoutineSignatureCase("runner-other_without_usage-transaction", "runner", "other_without_usage", "transaction", "skip"),
+    # role = grantor
+    RoutineSignatureCase("grantor-pg_catalog-direct-case_e", "grantor", "pg_catalog", "direct", "recover"),
+    RoutineSignatureCase("grantor-pg_catalog-transaction", "grantor", "pg_catalog", "transaction", "recover"),
+    RoutineSignatureCase("grantor-pg_catalog_keyword-direct", "grantor", "pg_catalog_keyword", "direct", "manual_grantor"),
+    RoutineSignatureCase("grantor-pg_catalog_keyword-transaction", "grantor", "pg_catalog_keyword", "transaction", "manual_grantor"),
+    RoutineSignatureCase("grantor-public-direct-case_b", "grantor", "public", "direct", "recover"),
+    RoutineSignatureCase("grantor-public-transaction-r4_p2", "grantor", "public", "transaction", "recover"),
+    RoutineSignatureCase("grantor-other_with_usage-direct", "grantor", "other_with_usage", "direct", "recover"),
+    RoutineSignatureCase("grantor-other_with_usage-transaction", "grantor", "other_with_usage", "transaction", "recover"),
+    RoutineSignatureCase("grantor-other_without_usage-direct", "grantor", "other_without_usage", "direct", "manual_grantor"),
+    RoutineSignatureCase("grantor-other_without_usage-transaction", "grantor", "other_without_usage", "transaction", "manual_grantor"),
+    # role = owner
+    RoutineSignatureCase("owner-pg_catalog-direct", "owner", "pg_catalog", "direct", "recover"),
+    RoutineSignatureCase("owner-pg_catalog-transaction-case_d", "owner", "pg_catalog", "transaction", "recover"),
+    RoutineSignatureCase("owner-pg_catalog_keyword-direct", "owner", "pg_catalog_keyword", "direct", "recover"),
+    RoutineSignatureCase("owner-pg_catalog_keyword-transaction", "owner", "pg_catalog_keyword", "transaction", "manual_owner"),
+    RoutineSignatureCase("owner-public-direct", "owner", "public", "direct", "recover"),
+    RoutineSignatureCase("owner-public-transaction", "owner", "public", "transaction", "recover"),
+    RoutineSignatureCase(
+        "owner-public-transaction-both_without_usage-r4_p2",
+        "owner",
+        "public",
+        "transaction",
+        "recover",
+        grantor_lacks_public=True,
+    ),
+    RoutineSignatureCase("owner-other_with_usage-direct", "owner", "other_with_usage", "direct", "recover"),
+    RoutineSignatureCase("owner-other_with_usage-transaction", "owner", "other_with_usage", "transaction", "recover"),
+    RoutineSignatureCase("owner-other_without_usage-direct", "owner", "other_without_usage", "direct", "recover"),
+    RoutineSignatureCase("owner-other_without_usage-transaction-case_c", "owner", "other_without_usage", "transaction", "manual_owner"),
+    RoutineSignatureCase(
+        "owner-other_without_usage-transaction-case_a",
+        "owner",
+        "other_without_usage",
+        "transaction",
+        "manual_owner",
+        forced_acl=True,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", ROUTINE_SIGNATURE_CASES, ids=lambda case: case.case_id)
+def test_routine_signature_resolution_matrix(
+    monkeypatch, request, server_roles, owner, case: RoutineSignatureCase
 ):
+    """Cover role x schema x path for 005's shared signature-resolution check."""
+    routine_owner = server_roles("routine_owner", "NOSUPERUSER")
+    grantor_membership = (
+        f' IN ROLE "{routine_owner}"'
+        if case.path == "transaction" and not case.forced_acl
+        else ""
+    )
+    grantor = server_roles("grantor", f"NOSUPERUSER INHERIT{grantor_membership}")
+    operator_roles = f'"{routine_owner}", "{grantor}"'
+
+    # The runner-public cells use a minimal database with no public tables so 005
+    # reaches the routine guard directly without failing on table statements first.
+    if case.outcome == "skip_runner_public":
+        monkeypatch.delenv("DATABASE_SCHEMA", raising=False)
+        with _temporary_database(owner) as db_name:
+            superuser = _engine(db_name)
+            runner_engine = _engine(db_name, owner)
+            try:
+                _run_sql(
+                    superuser,
+                    """
+                    GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+                    """,
+                )
+                _run_routine_signature_case(
+                    runner_engine, superuser, server_roles, owner, routine_owner, grantor, operator_roles, case
+                )
+            finally:
+                runner_engine.dispose()
+                superuser.dispose()
+        return
+
+    exposed_database = request.getfixturevalue("exposed_database")
+    superuser = request.getfixturevalue("superuser")
+    _run_routine_signature_case(
+        exposed_database, superuser, server_roles, owner, routine_owner, grantor, operator_roles, case
+    )
+
+
+def _run_routine_signature_case(
+    runner_engine: Engine,
+    superuser: Engine,
+    server_roles: Callable[[str, str], str],
+    owner: str,
+    routine_owner: str,
+    grantor: str,
+    operator_roles: str,
+    case: RoutineSignatureCase,
+) -> None:
+    schema_owner: str | None = None
+    if case.schema == "public":
+        schema_owner = server_roles("schema_owner", "NOSUPERUSER")
+        operator_roles = f'{operator_roles}, "{schema_owner}"'
+    operator = server_roles("operator", f"NOSUPERUSER INHERIT IN ROLE {operator_roles}")
+
+    if case.schema in ("pg_catalog", "pg_catalog_keyword"):
+        type_name = "text" if case.schema == "pg_catalog" else "integer"
+        target_schema = "pg_catalog"
+        setup_type = ""
+    elif case.schema == "public":
+        type_name = "public.shown"
+        target_schema = "public"
+        setup_type = "CREATE DOMAIN public.shown AS integer;"
+    else:
+        type_name = "hidden.t"
+        target_schema = "hidden"
+        setup_type = "CREATE SCHEMA hidden; CREATE DOMAIN hidden.t AS integer;"
+
     _run_sql(
         superuser,
         f"""
-        CREATE SCHEMA hidden;
-        CREATE DOMAIN hidden.t AS integer;
-        CREATE FUNCTION public.f(hidden.t) RETURNS integer LANGUAGE sql AS 'SELECT 1';
-        CREATE FUNCTION public.result_only(OUT value hidden.t)
-          LANGUAGE sql AS 'SELECT 1::hidden.t';
-        ALTER FUNCTION public.f(hidden.t) OWNER TO "{owner}";
-        ALTER FUNCTION public.result_only() OWNER TO "{owner}";
-        GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO anon;
-        SET ROLE "{owner}";
-        CREATE TABLE public.t1 (id integer);
-        GRANT SELECT ON public.t1 TO anon, authenticated;
+        GRANT "{routine_owner}" TO "{owner}";
+        {setup_type}
+        CREATE FUNCTION public.f({type_name}) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        ALTER FUNCTION public.f({type_name}) OWNER TO "{routine_owner}";
+        REVOKE ALL ON FUNCTION public.f({type_name}) FROM PUBLIC;
         """,
     )
-    function_acl = text(
-        "SELECT proacl::text FROM pg_proc WHERE oid = 'public.f(hidden.t)'::regprocedure"
-    )
-    with superuser.connect() as connection:
-        assert not connection.scalar(
-            text("SELECT has_schema_privilege(:role, 'hidden', 'USAGE')"), {"role": owner}
+    signature = f"public.f({type_name})"
+    if case.forced_acl:
+        _run_sql(
+            superuser,
+            f"""
+            UPDATE pg_proc
+            SET proacl = ARRAY[
+              format('%I=X/%I', '{routine_owner}', '{routine_owner}')::aclitem,
+              format('anon=X/%I', '{grantor}')::aclitem
+            ]
+            WHERE oid = '{signature}'::regprocedure;
+            """,
         )
-        before = connection.scalar(function_acl)
-        assert before is not None
-    warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
-    assert len(warnings) == 1
-    assert "skipped public.f(hidden.t)" in warnings[0] and "USAGE" in warnings[0]
-    assert "revoke it with" not in warnings[0]
-    assert {item.object for item in _data_api_access(exposed_database)} == {"f(hidden.t)"}
+    else:
+        _run_sql(
+            superuser,
+            f"""
+            GRANT USAGE ON SCHEMA {target_schema} TO "{routine_owner}", "{grantor}";
+            GRANT EXECUTE ON FUNCTION {signature} TO "{grantor}" WITH GRANT OPTION;
+            """,
+        )
+        _run_as_session_role(
+            superuser, grantor, f"GRANT EXECUTE ON FUNCTION {signature} TO anon;"
+        )
+        if case.path == "transaction":
+            _run_sql(
+                superuser,
+                f'REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION {signature} FROM "{grantor}";',
+            )
+
+    runner_has_usage = case.schema == "other_with_usage" or case.role != "runner"
+    routine_owner_has_usage = case.schema == "other_with_usage" or not (
+        case.role in ("owner", "runner")
+        or (
+            case.path == "transaction"
+            and (case.role == "grantor" or case.grantor_lacks_public)
+        )
+    )
+    grantor_has_usage = case.schema == "other_with_usage" or (
+        case.role != "grantor" and not case.grantor_lacks_public
+    )
+
+    if case.schema == "public":
+        assert schema_owner is not None
+        _run_sql(
+            superuser,
+            f"""
+            ALTER SCHEMA public OWNER TO "{schema_owner}";
+            REVOKE USAGE ON SCHEMA public FROM PUBLIC, "{owner}", "{routine_owner}", "{grantor}";
+            REVOKE anon, authenticated, service_role FROM "{owner}";
+            """,
+        )
+    elif case.schema in ("pg_catalog", "pg_catalog_keyword"):
+        _run_sql(
+            superuser,
+            f'REVOKE USAGE ON SCHEMA pg_catalog FROM PUBLIC, "{owner}", "{routine_owner}", "{grantor}";',
+        )
+    else:
+        _run_sql(
+            superuser,
+            f'REVOKE USAGE ON SCHEMA hidden FROM PUBLIC, "{owner}", "{routine_owner}", "{grantor}";',
+        )
+
+    grant_to = [
+        role_name
+        for role_name, expected in (
+            (owner, runner_has_usage),
+            (routine_owner, routine_owner_has_usage),
+            (grantor, grantor_has_usage),
+        )
+        if expected
+    ]
+    if grant_to:
+        quoted = ", ".join(f'"{role_name}"' for role_name in grant_to)
+        _run_sql(superuser, f"GRANT USAGE ON SCHEMA {target_schema} TO {quoted};")
+
+    usage = text("SELECT has_schema_privilege(:role, :schema, 'USAGE')")
     with superuser.connect() as connection:
-        assert connection.scalar(function_acl) == before
+        assert connection.scalar(usage, {"role": owner, "schema": target_schema}) is runner_has_usage
+        assert (
+            connection.scalar(usage, {"role": routine_owner, "schema": target_schema})
+            is routine_owner_has_usage
+        )
+        assert connection.scalar(usage, {"role": grantor, "schema": target_schema}) is grantor_has_usage
+        schema_acl_before = connection.scalar(
+            text("SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public'")
+        )
+    expected_grant = {Grant(signature, None, "anon", grantor, "EXECUTE")}
+    assert _data_api_grants(superuser) >= expected_grant
+
+    if case.outcome in ("abort_pg_catalog", "abort_pg_catalog_skip"):
+        error, notices = _run_sql_capture_error(runner_engine, LOCKDOWN.read_text())
+        assert "pg_catalog" in str(error)
+        warnings = [w for w in _warnings(notices) if signature in w]
+        if case.outcome == "abort_pg_catalog_skip":
+            assert len(warnings) == 1
+            assert (
+                f"skipped {signature}: the running role lacks USAGE on argument type schemas pg_catalog."
+                in warnings[0]
+            )
+            assert "revoke it with" not in warnings[0]
+        elif case.path == "direct":
+            assert len(warnings) == 1
+            assert "skipped" not in warnings[0]
+            assert "lacks USAGE" not in warnings[0]
+            assert "revoke it with: " in warnings[0]
+        else:
+            # On the transaction path, block 1's ::boolean cast in jsonb option
+            # extraction fails before emitting the warning; either way no skip
+            # warning is emitted for text and rollback keeps the grant intact.
+            assert all("skipped" not in w and "lacks USAGE" not in w for w in warnings)
+        assert expected_grant <= _data_api_grants(superuser)
+        return
+
+    if case.outcome == "skip_runner_public":
+        (warning,) = _warnings(_run_sql(runner_engine, LOCKDOWN.read_text()))
+        assert (
+            f"skipped {signature}: the running role lacks USAGE on argument type schemas public."
+            in warning
+        )
+        assert "revoke it with" not in warning
+        assert _data_api_grants(superuser) == expected_grant
+        return
+
+    warnings = _warnings(_run_sql(runner_engine, LOCKDOWN.read_text()))
+    routine_warnings = [w for w in warnings if signature in w]
+    assert len(routine_warnings) == 1
+    warning = routine_warnings[0]
+
+    if case.outcome == "skip":
+        assert f"skipped {signature}: the running role lacks USAGE on argument type schemas {target_schema}." in warning
+        assert "revoke it with" not in warning
+        assert _data_api_grants(superuser) == expected_grant
+        assert {item.object for item in _data_api_access(runner_engine)} == {
+            f"f({type_name})"
+        }
+        return
+
+    if case.outcome == "manual_grantor":
+        assert warning == (
+            f"WARNING:  {grantor} granted anon EXECUTE on {signature}, and this run kept it. "
+            f"The grantor lacks USAGE on argument type schemas {target_schema}. Resolve this grant manually."
+        )
+        assert _data_api_grants(superuser) == expected_grant
+        return
+
+    if case.outcome == "manual_owner":
+        assert warning == (
+            f"WARNING:  {grantor} granted anon EXECUTE on {signature}, and this run kept it. "
+            f"Revoking it needs a grant option from the owner {routine_owner}, "
+            f"which lacks USAGE on argument type schemas {target_schema}. Resolve this grant manually."
+        )
+        assert _data_api_grants(superuser) == expected_grant
+        return
+
+    assert case.outcome == "recover"
+    assert _data_api_grants(superuser) == expected_grant
+    assert "lacks USAGE" not in warning
+    assert "revoke it with: " in warning
+    if case.path == "direct":
+        assert "temporarily supplies" not in warning
+    else:
+        assert "temporarily supplies" in warning
+    before_grantor_acl = _grantee_acl_entries(superuser, grantor)
+    assert _warnings(_run_as_session_role(superuser, operator, _statement(warning))) == []
+    assert _data_api_grants(superuser) == set()
+    assert _data_api_access(superuser) == []
+    assert _grantee_acl_entries(superuser, grantor) == before_grantor_acl
+    with superuser.connect() as connection:
+        assert (
+            connection.scalar(
+                text("SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public'")
+            )
+            == schema_acl_before
+        )
+        assert connection.scalar(usage, {"role": owner, "schema": target_schema}) is runner_has_usage
+        assert (
+            connection.scalar(usage, {"role": routine_owner, "schema": target_schema})
+            is routine_owner_has_usage
+        )
+        assert connection.scalar(usage, {"role": grantor, "schema": target_schema}) is grantor_has_usage
 
 
-def test_lockdown_reports_manual_recovery_when_grantor_cannot_name_signature_type(
-    exposed_database, superuser, server_roles, owner
+@pytest.mark.parametrize("type_name", ["text[]", "integer[]", "json"])
+def test_pg_catalog_array_and_parser_keyword_types(
+    exposed_database, superuser, server_roles, owner, type_name: str
 ):
+    """005 tracks whether PostgreSQL requires pg_catalog USAGE for each pg_catalog type."""
     grantor = server_roles("grantor", "NOSUPERUSER")
     _run_sql(
         superuser,
         f"""
-        CREATE SCHEMA hidden;
-        CREATE DOMAIN hidden.t AS integer;
-        GRANT USAGE ON SCHEMA hidden TO "{owner}", "{grantor}";
-        SET ROLE "{owner}";
-        CREATE FUNCTION public.f(hidden.t) RETURNS integer LANGUAGE sql AS 'SELECT 1';
-        GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO "{grantor}" WITH GRANT OPTION;
+        CREATE FUNCTION public.f_type({type_name}) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        ALTER FUNCTION public.f_type({type_name}) OWNER TO "{owner}";
+        REVOKE ALL ON FUNCTION public.f_type({type_name}) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION public.f_type({type_name}) TO "{grantor}" WITH GRANT OPTION;
         """,
     )
     _run_as_session_role(
-        superuser, grantor, "GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO anon;"
+        superuser, grantor, f"GRANT EXECUTE ON FUNCTION public.f_type({type_name}) TO anon;"
     )
-    _run_sql(superuser, f'REVOKE USAGE ON SCHEMA hidden FROM "{grantor}";')
+    _run_sql(
+        superuser,
+        f'REVOKE USAGE ON SCHEMA pg_catalog FROM PUBLIC, "{grantor}";'
+        f' GRANT USAGE ON SCHEMA pg_catalog TO "{owner}";',
+    )
+    requires_usage = type_name == "integer[]"
+    if type_name == "json":
+        try:
+            _run_as_session_role(superuser, grantor, "SELECT to_regtype('json');")
+            requires_usage = False
+        except InsufficientPrivilege:
+            requires_usage = True
+
     (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
-    assert f"{grantor} granted anon EXECUTE on public.f(hidden.t)" in warning
-    assert "grantor lacks USAGE on argument type schemas hidden" in warning
-    assert "revoke it with" not in warning
-    assert _data_api_grants(superuser) == {
-        Grant("public.f(hidden.t)", None, "anon", grantor, "EXECUTE")
-    }
+    signature = f"public.f_type({type_name})"
+    if requires_usage:
+        assert warning == (
+            f"WARNING:  {grantor} granted anon EXECUTE on {signature}, and this run kept it. "
+            "The grantor lacks USAGE on argument type schemas pg_catalog. Resolve this grant manually."
+        )
+        assert _data_api_grants(superuser) == {Grant(signature, None, "anon", grantor, "EXECUTE")}
+    else:
+        assert "lacks USAGE" not in warning
+        assert _warnings(_run_as_session_role(superuser, grantor, _statement(warning))) == []
+        assert _data_api_grants(superuser) == set()
+        assert _data_api_access(superuser) == []
 
 
 def test_lockdown_skips_a_procedure_only_for_a_hidden_input_type(
@@ -1120,6 +1449,8 @@ def test_lockdown_skips_a_procedure_only_for_a_hidden_input_type(
         f"""
         CREATE SCHEMA hidden;
         CREATE DOMAIN hidden.t AS integer;
+        CREATE FUNCTION public.result_only(OUT value hidden.t)
+          LANGUAGE sql AS 'SELECT 1::hidden.t';
         CREATE PROCEDURE public.out_only(IN n integer, OUT value hidden.t)
           LANGUAGE plpgsql AS 'BEGIN value := n; END';
         CREATE PROCEDURE public.in_arg(IN value hidden.t)
@@ -1128,10 +1459,12 @@ def test_lockdown_skips_a_procedure_only_for_a_hidden_input_type(
           LANGUAGE plpgsql AS 'BEGIN NULL; END';
         CREATE PROCEDURE public.variadic_arg(VARIADIC value hidden.t[])
           LANGUAGE plpgsql AS 'BEGIN NULL; END';
+        ALTER FUNCTION public.result_only() OWNER TO "{owner}";
         ALTER PROCEDURE public.out_only OWNER TO "{owner}";
         ALTER PROCEDURE public.in_arg OWNER TO "{owner}";
         ALTER PROCEDURE public.inout_arg OWNER TO "{owner}";
         ALTER PROCEDURE public.variadic_arg OWNER TO "{owner}";
+        GRANT EXECUTE ON FUNCTION public.result_only() TO anon, authenticated;
         GRANT EXECUTE ON PROCEDURE public.out_only, public.in_arg, public.inout_arg,
           public.variadic_arg TO anon, authenticated;
         """,
@@ -1147,11 +1480,11 @@ def test_lockdown_skips_a_procedure_only_for_a_hidden_input_type(
         )
         before = dict(connection.execute(procedure_acls).all())
     opened = {item.object for item in _data_api_access(exposed_database)}
-    assert skipped | {"out_only(integer)"} <= opened
+    assert skipped | {"out_only(integer)", "result_only()"} <= opened
 
     warnings = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
     # The OUT argument's type is printed with its mode and never looked up, so
-    # the out_only procedure closes like any other.
+    # the out_only procedure and result_only function close like any other.
     names = [
         "in_arg(IN value hidden.t)",
         "inout_arg(INOUT value hidden.t)",
@@ -1202,97 +1535,6 @@ def test_recovery_covers_a_kept_grant_on_a_procedure_with_a_hidden_out_type(
     assert _warnings(_run_sql(superuser, _statement(warning))) == []
     assert _data_api_grants(superuser) == set()
     assert _data_api_access(exposed_database) == []
-
-
-def test_recovery_adds_public_usage_for_a_routine_with_a_public_argument_type(
-    exposed_database, superuser, server_roles, owner
-):
-    """The grantor lacks USAGE on public, where the argument type lives.
-
-    Printed recovery adds that USAGE for the revoke, so 005 prints it rather
-    than leaving the grant for manual recovery.
-    """
-    grantor = server_roles("grantor", "NOSUPERUSER")
-    _run_sql(
-        superuser,
-        f"""
-        CREATE DOMAIN public.shown AS integer;
-        ALTER DOMAIN public.shown OWNER TO "{owner}";
-        CREATE FUNCTION public.f(public.shown) RETURNS integer LANGUAGE sql AS 'SELECT 1';
-        ALTER FUNCTION public.f(public.shown) OWNER TO "{owner}";
-        SET ROLE "{owner}";
-        GRANT EXECUTE ON FUNCTION public.f(public.shown) TO "{grantor}" WITH GRANT OPTION;
-        """,
-    )
-    _run_as_session_role(
-        superuser, grantor, "GRANT EXECUTE ON FUNCTION public.f(public.shown) TO anon;"
-    )
-    _run_sql(superuser, "REVOKE USAGE ON SCHEMA public FROM PUBLIC;")
-    usage = text("SELECT has_schema_privilege(:role, 'public', 'USAGE')")
-    with superuser.connect() as connection:
-        assert connection.scalar(usage, {"role": owner})
-        assert not connection.scalar(usage, {"role": grantor})
-
-    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
-    assert f"{grantor} granted anon EXECUTE on public.f(public.shown)" in warning
-    assert "lacks USAGE" not in warning
-    assert _data_api_grants(superuser) == {
-        Grant("public.f(public.shown)", None, "anon", grantor, "EXECUTE")
-    }
-    assert _warnings(_run_sql(superuser, _statement(warning))) == []
-    assert _data_api_grants(superuser) == set()
-    assert _data_api_access(exposed_database) == []
-    with superuser.connect() as connection:
-        assert not connection.scalar(usage, {"role": grantor})
-
-
-def test_lockdown_reports_manual_recovery_when_owner_cannot_name_signature_type(
-    exposed_database, superuser, server_roles, owner
-):
-    """The grantor inherits the routine owner's role and has lost its own option.
-
-    PostgreSQL lets the owner revoke that option without CASCADE, since the
-    grantor still holds it through the owner. Revoking the grantor's grant then
-    needs a grant option from the owner, which can't name the routine's
-    argument type. So 005 prints no SQL and names the owner.
-    """
-    routine_owner = server_roles("routine_owner", "NOSUPERUSER")
-    grantor = server_roles("grantor", f'NOSUPERUSER INHERIT IN ROLE "{routine_owner}"')
-    _run_sql(
-        superuser,
-        f"""
-        GRANT "{routine_owner}" TO "{owner}";
-        CREATE SCHEMA hidden;
-        CREATE DOMAIN hidden.t AS integer;
-        GRANT USAGE ON SCHEMA hidden TO "{owner}", "{grantor}";
-        CREATE FUNCTION public.f(hidden.t) RETURNS integer LANGUAGE sql AS 'SELECT 1';
-        ALTER FUNCTION public.f(hidden.t) OWNER TO "{routine_owner}";
-        REVOKE ALL ON FUNCTION public.f(hidden.t) FROM PUBLIC;
-        GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO "{grantor}" WITH GRANT OPTION;
-        """,
-    )
-    _run_as_session_role(
-        superuser, grantor, "GRANT EXECUTE ON FUNCTION public.f(hidden.t) TO anon;"
-    )
-    _run_sql(
-        superuser,
-        f'REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION public.f(hidden.t) FROM "{grantor}";',
-    )
-    usage = text("SELECT has_schema_privilege(:role, 'hidden', 'USAGE')")
-    with superuser.connect() as connection:
-        assert connection.scalar(usage, {"role": owner})
-        assert connection.scalar(usage, {"role": grantor})
-        assert not connection.scalar(usage, {"role": routine_owner})
-
-    (warning,) = _warnings(_run_sql(exposed_database, LOCKDOWN.read_text()))
-    assert warning == (
-        f"WARNING:  {grantor} granted anon EXECUTE on public.f(hidden.t), and this run "
-        f"kept it. Revoking it needs a grant option from the owner {routine_owner}, "
-        "which lacks USAGE on argument type schemas hidden. Resolve this grant manually."
-    )
-    assert _data_api_grants(superuser) == {
-        Grant("public.f(hidden.t)", None, "anon", grantor, "EXECUTE")
-    }
 
 
 @pytest.mark.parametrize("recovery", ["direct", "temporary", "cascade"])

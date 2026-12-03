@@ -98,6 +98,46 @@ set local search_path = pg_catalog, pg_temp;
 do $$
 declare
   recovery_begin constant text := 'begin; set local search_path = pg_catalog, pg_temp;';
+  pg_catalog_schema constant oid := 'pg_catalog'::regnamespace;
+  -- Return the argument type schemas that prevent role $1 from resolving
+  -- routine $2's signature under search_path = pg_catalog, pg_temp. Built-in
+  -- pg_catalog types require USAGE only when PostgreSQL emits a SQL-keyword
+  -- spelling (or array of one) that the parser expands to pg_catalog.<type>.
+  -- Printed recovery wraps missing public USAGE via schema_recovery when
+  -- $3 (uses_public_wrapper) is 1.
+  signature_blockers constant text := $sql$
+    with required_schemas as (
+      select distinct t.typnamespace as schema_oid
+      from pg_proc as p
+      cross join lateral unnest(p.proargtypes::oid[]) as arg(type_oid)
+      join pg_type as t on t.oid = arg.type_oid
+      join pg_type as base on base.oid = case
+        when t.typelem <> 0 and format_type(t.oid, null) = format_type(t.typelem, null) || '[]'
+        then t.typelem
+        else t.oid
+      end
+      cross join lateral (select format_type(base.oid, null) as spelling) as emitted
+      where p.oid = $2
+        and (
+          t.typnamespace <> $4
+          or (
+            left(emitted.spelling, 1) <> '"'
+            and (
+              emitted.spelling <> base.typname
+              or exists (
+                select 1 from pg_get_keywords() as kw
+                where kw.word = emitted.spelling and kw.catcode <> 'U'
+              )
+            )
+          )
+        )
+    )
+    select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
+    from required_schemas as req
+    join pg_namespace as n on n.oid = req.schema_oid
+    where not ($3 = 1 and n.oid = $5)
+      and not has_schema_privilege($1, n.oid, 'USAGE')
+  $sql$;
   schema_recovery constant text := $body$
 declare
   added_usage text;
@@ -135,12 +175,18 @@ $body$;
   relay_role text;
   relay_usage text;
   public_schema record;
+  runner_oid oid;
+  role_check record;
   warning_prefix text;
   warning_suffix text;
   roles_needing_usage oid[];
-  signature_schemas oid[];
   inaccessible_schemas text;
 begin
+  select r.oid
+  into runner_oid
+  from pg_roles as r
+  where r.rolname = current_user;
+
   select n.oid, not exists (
       select from aclexplode(n.nspacl) as x
       where x.grantee = 0 and x.privilege_type = 'USAGE'
@@ -199,22 +245,13 @@ begin
     end if;
 
     if object.relkind is null then
-      -- Check the types PostgreSQL looks up in the name above: the input types
-      -- in proargtypes. A FUNCTION's name lists only those. A PROCEDURE's name
-      -- also lists its OUT arguments, with their mode, and lookup skips them,
-      -- so their schemas need no USAGE. An array type always sits in its
-      -- element type's schema, so the array's schema covers the element's.
-      select array_agg(distinct t.typnamespace)
-      into signature_schemas
-      from pg_proc as p
-      cross join lateral unnest(p.proargtypes::oid[]) as arg(type_oid)
-      join pg_type as t on t.oid = arg.type_oid
-      where p.oid = object.oid;
-
-      select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
-      into inaccessible_schemas
-      from pg_namespace as n
-      where n.oid = any(signature_schemas) and not has_schema_privilege(n.oid, 'USAGE');
+      -- Only input types in proargtypes are resolved when looking up the
+      -- routine name; a procedure's OUT arguments are skipped. Pass 0/1 rather
+      -- than boolean literals so EXECUTE ... USING needs no explicit
+      -- pg_catalog.bool lookup when pg_catalog USAGE is restricted.
+      execute signature_blockers
+        into inaccessible_schemas
+        using runner_oid, object.oid, 0, pg_catalog_schema, public_schema.oid;
       if inaccessible_schemas is not null then
         raise warning 'skipped %: the running role lacks USAGE on argument type schemas %. Rerun 005 as a role that can alter the routine and has USAGE on those schemas.',
           object.name, inaccessible_schemas;
@@ -370,34 +407,32 @@ begin
       end if;
 
       if object.relkind is null then
-        -- The printed SQL names the routine as the grantor, and also as the
-        -- owner when it supplies a missing grant option. Each of those roles
-        -- needs USAGE on the schema of every type in that name. For public,
-        -- the recovery below adds USAGE for both roles, so it isn't checked
-        -- here. Where a role lacks USAGE on another such schema, print no SQL.
-        select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
-        into inaccessible_schemas
-        from pg_namespace as n
-        where n.oid = any(signature_schemas)
-          and n.oid <> public_schema.oid
-          and not has_schema_privilege(kept.grantor_oid, n.oid, 'USAGE');
-        if inaccessible_schemas is not null then
-          raise warning '% granted % % on %, and this run kept it. The grantor lacks USAGE on argument type schemas %. Resolve this grant manually.',
-            kept.grantor, kept.grantee, kept.privileges, object.name, inaccessible_schemas;
-          continue;
-        end if;
-        if kept.needs_transaction then
-          select string_agg(quote_ident(n.nspname), ', ' order by n.nspname)
-          into inaccessible_schemas
-          from pg_namespace as n
-          where n.oid = any(signature_schemas)
-            and n.oid <> public_schema.oid
-            and not has_schema_privilege(object.owner::oid, n.oid, 'USAGE');
+        -- Printed recovery names the routine as the grantor, and also as the
+        -- owner when it supplies a missing grant option. Check each role with
+        -- the same signature_blockers rule, enabling the public wrapper.
+        inaccessible_schemas := null;
+        for role_check in
+          select kept.grantor_oid as role_oid, 0 as is_owner
+          union all
+          select object.owner::oid, 1 where kept.needs_transaction
+          order by is_owner
+        loop
+          execute signature_blockers
+            into inaccessible_schemas
+            using role_check.role_oid, object.oid, 1, pg_catalog_schema, public_schema.oid;
           if inaccessible_schemas is not null then
-            raise warning '% granted % % on %, and this run kept it. Revoking it needs a grant option from the owner %, which lacks USAGE on argument type schemas %. Resolve this grant manually.',
-              kept.grantor, kept.grantee, kept.privileges, object.name, object.owner, inaccessible_schemas;
-            continue;
+            if role_check.is_owner = 1 then
+              raise warning '% granted % % on %, and this run kept it. Revoking it needs a grant option from the owner %, which lacks USAGE on argument type schemas %. Resolve this grant manually.',
+                kept.grantor, kept.grantee, kept.privileges, object.name, object.owner, inaccessible_schemas;
+            else
+              raise warning '% granted % % on %, and this run kept it. The grantor lacks USAGE on argument type schemas %. Resolve this grant manually.',
+                kept.grantor, kept.grantee, kept.privileges, object.name, inaccessible_schemas;
+            end if;
+            exit;
           end if;
+        end loop;
+        if inaccessible_schemas is not null then
+          continue;
         end if;
       end if;
 

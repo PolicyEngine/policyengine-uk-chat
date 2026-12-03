@@ -53,14 +53,16 @@ default too; undo it as that role.
 
 ## Manual recovery
 
-- If the running role lacks `USAGE` on a routine's argument type schema, it
-  skips that routine. Rerun 005 as a role that can alter the routine and
-  holds `USAGE` on its argument type schemas.
-- If the original grantor lacks `USAGE` on a routine's argument type schema
-  other than `public`, the remaining grant needs manual recovery. So does a
-  grant whose revoke needs a grant option from the routine's owner, when the
-  owner lacks that `USAGE`. Printed recovery adds any missing `USAGE` on
-  `public` itself.
+- If the running role lacks `USAGE` on a schema required to resolve a routine's
+  argument type (excluding unqualified `pg_catalog` types that resolve
+  without `USAGE` under 005's search path), it skips that routine. Rerun 005
+  as a role that can alter the routine and holds `USAGE` on those schemas.
+- If the original grantor lacks `USAGE` on a schema required to resolve a
+  routine's argument type (other than `public`, or `pg_catalog` when the
+  printed type resolves without `USAGE`), the remaining grant needs manual
+  recovery. So does a grant whose revoke needs a grant option from the
+  routine's owner, when the owner lacks that `USAGE`. Printed recovery adds any
+  missing `USAGE` on `public` itself.
 - Only input argument types count in these cases. A procedure's `OUT`
   arguments don't, because PostgreSQL doesn't look up their types when it
   resolves the routine's name.
