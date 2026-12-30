@@ -278,6 +278,109 @@ def test_open_pr_skips_existing_branch(pr_sandbox, monkeypatch):
     assert unchanged == REQUIREMENTS
 
 
+# ── Closing overtaken PRs (gh mocked) ────────────────────────────────────
+
+
+def _listed(number, branch, *, fork=False, bot=True):
+    return {
+        "number": number,
+        "headRefName": branch,
+        "isCrossRepository": fork,
+        "author": {"login": "app/policyengine" if bot else "someone", "is_bot": bot},
+    }
+
+
+def _bump(number, version):
+    return {"number": number, "version": Version(version)}
+
+
+def test_open_bumps_keeps_only_this_packages_own_prs(monkeypatch):
+    listing = [
+        _listed(9, "auto/bump-policyengine-0.46.0"),
+        _listed(1, "auto/bump-policyengine-0.44.1"),
+        _listed(2, "auto/bump-policyengine-observability-1.3.0"),
+        _listed(3, "auto/bump-policyengine-0.45.0", fork=True),
+        _listed(4, "auto/bump-policyengine-0.45.1", bot=False),
+        _listed(5, "auto/bump-policyengine-0.45.2-notes"),
+        _listed(6, "fix-chat"),
+    ]
+    monkeypatch.setattr(
+        bump,
+        "run",
+        lambda *args, capture=False: SimpleNamespace(stdout=json.dumps(listing)),
+    )
+    assert bump.open_bumps("policyengine") == [
+        _bump(1, "0.44.1"),
+        _bump(9, "0.46.0"),
+    ]
+    assert bump.open_bumps("policyengine-observability") == [_bump(2, "1.3.0")]
+
+
+def test_close_reasons_keep_the_newest_bump_of_each_kind():
+    reasons = bump.close_reasons(
+        Version("0.44.0"),
+        [
+            _bump(1, "0.43.9"),
+            _bump(2, "0.44.0"),
+            _bump(3, "0.44.1"),
+            _bump(4, "0.44.2"),
+            _bump(5, "0.45.0"),
+            # Newer by version although its text would sort first.
+            _bump(6, "0.100.0"),
+            _bump(7, "0.99.0"),
+        ],
+    )
+    assert reasons == {
+        1: "Closing this bump: `main` already pins 0.44.0.",
+        2: "Closing this bump: `main` already pins 0.44.0.",
+        3: "Closing this bump: #4 proposes 0.44.2, which overtakes 0.44.1.",
+        5: "Closing this bump: #6 proposes 0.100.0, which overtakes 0.45.0.",
+        7: "Closing this bump: #6 proposes 0.100.0, which overtakes 0.99.0.",
+    }
+
+
+def test_close_reasons_leave_a_lone_bump_open():
+    assert bump.close_reasons(Version("0.44.0"), [_bump(1, "0.44.1")]) == {}
+    assert bump.close_reasons(Version("0.44.0"), []) == {}
+
+
+def test_close_overtaken_keeps_branches_and_prs_with_added_work(monkeypatch):
+    closed = []
+    commits = {"1": 1, "2": 2}
+
+    def fake_run(*args, capture=False):
+        if args[:3] == ("gh", "pr", "view"):
+            listed = json.dumps({"commits": [{}] * commits[args[3]]})
+            return SimpleNamespace(stdout=listed)
+        closed.append(args)
+
+    monkeypatch.setattr(bump, "run", fake_run)
+    monkeypatch.setattr(
+        bump,
+        "open_bumps",
+        lambda package: [_bump(1, "0.45.0"), _bump(2, "0.45.1"), _bump(3, "0.46.0")],
+    )
+    bump.close_overtaken(REQUIREMENTS, "policyengine")
+    # No --delete-branch: the sweep would open the same bump again.
+    assert closed == [
+        (
+            "gh",
+            "pr",
+            "close",
+            "1",
+            "--comment",
+            "Closing this bump: #3 proposes 0.46.0, which overtakes 0.45.0.",
+        )
+    ]
+
+
+def test_close_overtaken_ignores_a_package_without_a_pin(monkeypatch):
+    monkeypatch.setattr(
+        bump, "open_bumps", lambda package: pytest.fail("should not list PRs")
+    )
+    bump.close_overtaken("fastapi\n", "policyengine")
+
+
 # ── Entry point ──────────────────────────────────────────────────────────
 
 
@@ -306,5 +409,39 @@ def test_main_dry_run_sweeps_all_pins_without_opening_prs(tmp_path, monkeypatch)
     monkeypatch.setattr(
         bump, "open_pr", lambda content, plan: pytest.fail("dry run must not open PRs")
     )
+    monkeypatch.setattr(
+        bump,
+        "close_overtaken",
+        lambda content, package: pytest.fail("dry run must not close PRs"),
+    )
     bump.main()
     assert swept == ["policyengine", "policyengine-observability"]
+
+
+def test_main_opens_the_new_bump_before_closing_overtaken_ones(tmp_path, monkeypatch):
+    # An up-to-date pin opens nothing, but its old PRs still have to go.
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "requirements.txt").write_text(REQUIREMENTS)
+    monkeypatch.chdir(tmp_path)
+    for name in ("DRY_RUN", "PACKAGE", "VERSION"):
+        monkeypatch.delenv(name, raising=False)
+    releases = {
+        "policyengine": [Version("0.45.0")],
+        "policyengine-observability": [Version("1.0.0")],
+    }
+    monkeypatch.setattr(bump, "pypi_releases", releases.__getitem__)
+    steps = []
+    monkeypatch.setattr(
+        bump, "open_pr", lambda content, plan: steps.append(("open", plan["package"]))
+    )
+    monkeypatch.setattr(
+        bump,
+        "close_overtaken",
+        lambda content, package: steps.append(("close", package)),
+    )
+    bump.main()
+    assert steps == [
+        ("open", "policyengine"),
+        ("close", "policyengine"),
+        ("close", "policyengine-observability"),
+    ]

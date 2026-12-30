@@ -16,6 +16,11 @@ package:
   potentially breaking upstream release surfaces as a visible PR instead of
   an untested deploy.
 
+Each package keeps at most one open PR of each kind: once the PR for a newer
+release is open, older ones are closed with a link to it, and so is every PR
+that the pin on main has caught up with. Their branches stay, because an
+existing branch is what stops the sweep from opening the same bump again.
+
 Version discovery reads PyPI's full `releases` map, never `info.version`,
 which only reports the newest release overall and would hide a same-minor
 patch behind a newer cross-minor release.
@@ -145,6 +150,74 @@ def branch_exists(branch: str) -> bool:
     return probe.returncode == 0
 
 
+def open_bumps(package: str) -> list[dict]:
+    """Open bump PRs for ``package`` that this workflow opened, oldest first."""
+    listing = run(
+        "gh", "pr", "list",
+        "--state", "open",
+        "--limit", "500",
+        "--json", "number,headRefName,isCrossRepository,author",
+        capture=True,
+    )
+    # A full match keeps policyengine apart from policyengine-observability.
+    branch = re.compile(rf"auto/bump-{re.escape(package)}-(\d+(?:\.\d+)*)")
+    found = []
+    for pr in json.loads(listing.stdout):
+        match = branch.fullmatch(pr["headRefName"])
+        if match is None or pr["isCrossRepository"] or not pr["author"].get("is_bot"):
+            continue
+        found.append({"number": pr["number"], "version": Version(match.group(1))})
+    return sorted(found, key=lambda pr: pr["number"])
+
+
+def close_reasons(current: Version, bumps: list[dict]) -> dict[int, str]:
+    """Map each overtaken PR number to the comment it is closed with.
+
+    Patch bumps and cross-minor bumps are compared among themselves, so a
+    major release doesn't close the patch that is waiting for CI.
+    """
+    next_minor = Version(f"{current.major}.{current.minor + 1}")
+    reasons = {}
+    for bump in bumps:
+        if bump["version"] <= current:
+            reasons[bump["number"]] = (
+                f"Closing this bump: `main` already pins {current}."
+            )
+            continue
+        same_kind = [
+            other
+            for other in bumps
+            if other["version"] > current
+            and (other["version"] >= next_minor) == (bump["version"] >= next_minor)
+        ]
+        newest = max(same_kind, key=lambda other: other["version"])
+        if newest["version"] > bump["version"]:
+            reasons[bump["number"]] = (
+                f"Closing this bump: #{newest['number']} proposes "
+                f"{newest['version']}, which overtakes {bump['version']}."
+            )
+    return reasons
+
+
+def has_added_work(number: int) -> bool:
+    """Whether anything was pushed to the PR after the bump commit."""
+    view = run("gh", "pr", "view", str(number), "--json", "commits", capture=True)
+    return len(json.loads(view.stdout)["commits"]) > 1
+
+
+def close_overtaken(content: str, package: str) -> None:
+    match = parse_pin(content, package)
+    if match is None:
+        return
+    reasons = close_reasons(Version(match.group("version")), open_bumps(package))
+    for number, comment in reasons.items():
+        if has_added_work(number):
+            print(f"{package}: #{number} is overtaken but has added work; left open.")
+            continue
+        run("gh", "pr", "close", str(number), "--comment", comment)
+        print(f"{package}: closed #{number}")
+
+
 def open_pr(content: str, plan: dict) -> None:
     package, match, target = plan["package"], plan["match"], plan["target"]
     crosses_minor = plan["crosses_minor"]
@@ -237,6 +310,8 @@ def main() -> None:
             if dry_run:
                 continue
             open_pr(content, plan)
+        if not dry_run:
+            close_overtaken(content, name)
 
 
 if __name__ == "__main__":
