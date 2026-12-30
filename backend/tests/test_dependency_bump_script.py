@@ -9,6 +9,7 @@ subprocesses.
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -290,8 +291,12 @@ def _listed(number, branch, *, fork=False, bot=True):
     }
 
 
-def _bump(number, version):
-    return {"number": number, "version": Version(version)}
+def _bump(number, version, package="policyengine"):
+    return {
+        "number": number,
+        "version": Version(version),
+        "branch": f"auto/bump-{package}-{version}",
+    }
 
 
 def test_open_bumps_keeps_only_this_packages_own_prs(monkeypatch):
@@ -313,7 +318,9 @@ def test_open_bumps_keeps_only_this_packages_own_prs(monkeypatch):
         _bump(1, "0.44.1"),
         _bump(9, "0.46.0"),
     ]
-    assert bump.open_bumps("policyengine-observability") == [_bump(2, "1.3.0")]
+    assert bump.open_bumps("policyengine-observability") == [
+        _bump(2, "1.3.0", "policyengine-observability")
+    ]
 
 
 def test_close_reasons_keep_the_newest_bump_of_each_kind():
@@ -355,6 +362,7 @@ def test_close_overtaken_keeps_branches_and_prs_with_added_work(monkeypatch):
         closed.append(args)
 
     monkeypatch.setattr(bump, "run", fake_run)
+    monkeypatch.setattr(bump, "never_had_a_preview", lambda branch: True)
     monkeypatch.setattr(
         bump,
         "open_bumps",
@@ -372,6 +380,94 @@ def test_close_overtaken_keeps_branches_and_prs_with_added_work(monkeypatch):
             "Closing this bump: #3 proposes 0.46.0, which overtakes 0.45.0.",
         )
     ]
+
+
+_BRANCH = "auto/bump-policyengine-0.45.0"
+
+
+def _preview_runs(*conclusions, total=None, branch=_BRANCH):
+    return json.dumps(
+        {
+            "total_count": len(conclusions) if total is None else total,
+            "workflow_runs": [
+                {"head_branch": branch, "conclusion": conclusion}
+                for conclusion in conclusions
+            ],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        (_preview_runs("skipped"), True),
+        (_preview_runs("skipped", "skipped"), True),
+        # A preview was started. It can have data whatever its run's result.
+        (_preview_runs("success"), False),
+        (_preview_runs("failure"), False),
+        (_preview_runs("cancelled"), False),
+        (_preview_runs("skipped", "success"), False),
+        # Still running.
+        (_preview_runs(None), False),
+        # No clear answer.
+        (_preview_runs(), False),
+        (_preview_runs("skipped", total=2), False),
+        (_preview_runs("skipped", branch="fix-chat"), False),
+        ("{}", False),
+        ("", False),
+        ("null", False),
+    ],
+)
+def test_never_had_a_preview_needs_a_clear_answer(monkeypatch, answer, expected):
+    monkeypatch.setattr(
+        bump, "run", lambda *args, capture=False: SimpleNamespace(stdout=answer)
+    )
+    assert bump.never_had_a_preview(_BRANCH) is expected
+
+
+def test_never_had_a_preview_is_false_when_github_refuses(monkeypatch):
+    def refuse(*args, capture=False):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(bump, "run", refuse)
+    assert bump.never_had_a_preview(_BRANCH) is False
+
+
+def test_close_overtaken_lists_a_pr_with_a_preview_and_leaves_it_open(
+    monkeypatch, capsys
+):
+    # Closing a PR removes its preview's data, so #1 and #2 stay open.
+    results = {"0.43.0": "success", "0.45.0": "failure", "0.45.1": "skipped"}
+    closed = []
+
+    def fake_run(*args, capture=False):
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(stdout=json.dumps({"commits": [{}]}))
+        if args[:2] == ("gh", "api"):
+            branch = next(a for a in args if a.startswith("branch="))[len("branch="):]
+            conclusion = results[branch.rsplit("-", 1)[1]]
+            return SimpleNamespace(stdout=_preview_runs(conclusion, branch=branch))
+        closed.append(args[:4])
+
+    monkeypatch.setattr(bump, "run", fake_run)
+    monkeypatch.setattr(
+        bump,
+        "open_bumps",
+        lambda package: [
+            _bump(1, "0.43.0"),
+            _bump(2, "0.45.0"),
+            _bump(3, "0.45.1"),
+            _bump(4, "0.46.0"),
+        ],
+    )
+    bump.close_overtaken(REQUIREMENTS, "policyengine")
+    assert closed == [("gh", "pr", "close", "3")]
+    listed = capsys.readouterr().out
+    for number in (1, 2):
+        assert (
+            f"#{number} is overtaken but may have a preview with data of its own; "
+            "left open."
+        ) in listed
 
 
 def test_close_overtaken_ignores_a_package_without_a_pin(monkeypatch):
