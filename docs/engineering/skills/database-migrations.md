@@ -25,6 +25,135 @@ Do not introduce a second schema mutation path. Application startup must not
 call `SQLModel.metadata.create_all`, run `ALTER TABLE`, or create indexes.
 Temporary databases owned by unit tests may use `create_all` as fixture setup.
 
+## PostgreSQL privileges in public
+
+PostgREST serves only its configured schemas. PostgreSQL grants on new
+objects depend on the object creator's default privileges. Existing objects
+retain their grants when defaults change.
+See [Supabase's Data API privilege guide](https://supabase.com/docs/guides/api/securing-your-api#default-privileges).
+The backend connects directly, billing uses the service role, and the frontend
+uses Supabase for auth only.
+
+`supabase/migrations/005_lock_down_data_api.sql` restricts object grants to
+PUBLIC, `anon` and `authenticated`. 005 operates on existing objects in
+`public` only and leaves schema `USAGE` grants in place. It enables row-level
+security on tables whose owner's privileges the running role holds.
+It warns about objects whose owners' privileges the running role lacks, and
+about routines whose argument type schemas it cannot use.
+The production and preview workflows pass the same URL as `DATABASE_URL` and
+`ALEMBIC_DATABASE_URL`. Run 005 as that role so its default grants apply to
+objects Alembic creates. Rerun 005 after every Alembic upgrade in the same
+release step before the backend deploys. With `psql`, read stderr for the
+warnings and recovery SQL.
+
+PostgreSQL records a grantor with each grant. Each REVOKE acts as one role and
+removes only the grants with that role as grantor. For that role, PostgreSQL
+picks either the running role or a role that owns the object or holds grant
+options on it and whose privileges the running role holds; a superuser's
+REVOKE acts as the object's owner. When several roles qualify, PostgreSQL
+doesn't specify which one it picks, and its REVOKE reference recommends
+`SET ROLE` to choose. A grant with any other grantor stays. 005 warns about
+each grant that still reaches PUBLIC, `anon` or `authenticated`, names its
+grantor, and usually gives SQL to revoke it as that role. If a grantor other
+than the object owner has since become a superuser, PostgreSQL attributes its
+revokes to the object owner. 005 names the historical grant for manual recovery
+during planned role maintenance. If an ordinary grantor still holds the
+necessary grant option in its own name, the warning gives:
+
+```sql
+set role <grantor>; revoke <privileges> on <object> from <grantee>; reset role;
+```
+
+Printed routine revokes set a local search path so the argument types resolve
+to the same overload that 005 inspected. If the original grantor lacks
+`USAGE` on a schema named by a signature type, 005 identifies that grant for
+manual recovery.
+
+A column grant's statement lists the column after the privilege; a direct
+table-level option also authorizes a column revoke. Otherwise, 005 prints one
+transaction for all the grants that grantor made to PUBLIC, `anon` and
+`authenticated` on that object. The transaction acts as the owner to grant the
+missing options, acts as the grantor to revoke the kept grants, then acts as
+the owner to restore the grantor's prior ACL entries. It removes each temporary
+privilege entirely unless the owner already granted that privilege to the
+grantor on that object or column, in which case it removes only the option.
+Because a table revoke also affects column privileges, a table restore then
+reinstates the owner's prior column grants and their grant options. Recovery
+orders downstream grantors before the grantor whose option they used.
+
+Run the SQL in the order 005 prints it, from a session that can `SET ROLE` to
+each named role. If an object owner or grantor has lost `USAGE` on `public`,
+the recovery transaction rechecks access as it runs. It supplies any missing
+privilege as the schema owner and revokes only the `USAGE` it added. When a pre-existing
+column option has downstream grants, the recovery transaction creates a
+NOLOGIN role to supply a second column option
+during the restore. The warning asks for a session with `CREATEROLE` for that
+case. If `PUBLIC` lacks `USAGE` on the schema, the session also needs to
+`SET ROLE` to the schema owner to grant the temporary role access. The
+transaction drops the role after restoring the column grants.
+If a downstream grant still depends on a temporary option, the restore fails
+with SQLSTATE 2BP01 and PostgreSQL rolls back the whole transaction.
+
+Without CASCADE, PostgreSQL refuses to revoke a privilege from a role that has
+granted it on through its grant option. When `anon` or `authenticated` has done
+that, 005 revokes nothing from that role on that object and warns with the
+CASCADE statement, which also revokes dependent grants.
+005 never cascades by itself. Either run that statement and then 005 again, or
+run the SQL that follows the warning. A column grant can outlive that CASCADE;
+the rerun then prints the recovery transaction for it. PostgreSQL can still
+refuse a revoke or restore without CASCADE when `anon` or `authenticated`
+passed a grant option on to a role outside those three, or when the two gave
+each other one.
+
+005 also warns once for each direct membership through which `anon` or
+`authenticated` inherits another role's privileges, and prints a quoted
+`REVOKE <role> FROM <member>` statement. On PostgreSQL 16 and later it checks
+the membership's `inherit_option` and adds `GRANTED BY <grantor>`, because from
+16 a revoke removes only a membership that its own role granted. PostgreSQL
+accepts that statement from a superuser and, unless the role it revokes has
+`SUPERUSER`, from a role with both the grantor's privileges and the ADMIN OPTION
+on that role. Each warning names who can run it. Earlier versions check the
+member's `rolinherit`. From 16, PostgreSQL also refuses to take a role's
+last ADMIN OPTION while a membership that role granted stands, so 005 prints
+those memberships too, even when they give `anon` and `authenticated` nothing,
+each ahead of the membership it depends on. To keep a role in one of those
+memberships, grant it again as another role first. Where an ADMIN OPTION comes
+only through a loop of grants, PostgreSQL refuses to take a role's last ADMIN
+OPTION in the loop while a membership that role granted stands, so plain
+revokes can't close the loop. There 005 gives a `CASCADE` statement for each
+membership that earlier statements leave standing, and the warnings name every
+membership each `CASCADE` removes. Run
+the statements in the printed order, after checking each membership's purpose:
+removing it affects every database on the server. 005 never revokes memberships
+itself.
+
+005 also removes the running role's default grants to those three in `public`.
+On `user_credits` and `token_usage` it drops "Service manages credits" and
+"Service inserts usage", two policies that admit every role. It grants
+`service_role` the SELECT and INSERT privileges billing uses on both tables,
+plus UPDATE on `user_credits`. The "Users read own" policies on both tables
+stay, so unless another policy admits `anon` or `authenticated`, a SELECT grant
+someone adds back still reaches only the signed-in user's rows.
+
+Rerun 005 after any new table, view, materialized view, sequence, routine, or
+grant in `public`. Other creators keep their own default privileges. 005 warns
+about global defaults of the running role or roles whose privileges it holds
+that grant `anon` or `authenticated` anything, or grant PUBLIC any table or
+sequence privilege. The running role's global routine default removes the
+built-in PUBLIC EXECUTE for its new routines in every schema. Routines created
+by another role still get PUBLIC EXECUTE unless that role's defaults remove
+it. Grant EXECUTE explicitly to roles that should call the running role's new
+routines, including roles served by row-level security policies that call them.
+
+005 waits at most 5 seconds for each lock. If a long query holds a table past
+that, 005 stops and changes nothing, so run it again. It takes an exclusive
+lock only to turn on row-level security or drop one of those two billing
+policies, so a rerun locks only a table that still lacks row-level security or
+still has one of them.
+
+Serving a table through the Data API takes a new Supabase migration with an
+explicit policy.
+
 ## Revision creation
 
 Alembic revision files MUST be autogenerated through the CLI:
@@ -48,9 +177,13 @@ Record any such edit in the revision comment. Review every generated operation,
 including its downgrade, before applying it.
 
 Use `ALEMBIC_DATABASE_URL` for migration commands and `DATABASE_URL` for the
-application. They may refer to the same database locally, but deployed
-migration credentials may have schema-change permissions that the runtime
-credential does not. Never commit or print either credential.
+application. They may refer to the same database locally. Deployed migration
+credentials may hold schema-change permissions that the runtime credential
+lacks, but the runtime role must still own the tables, inherit their owner's
+privileges, or have BYPASSRLS, and a table that forces row-level security needs
+BYPASSRLS or a superuser. Otherwise row-level security can hide the tables'
+rows from it. Never commit or print either
+credential.
 
 ## Verification
 
