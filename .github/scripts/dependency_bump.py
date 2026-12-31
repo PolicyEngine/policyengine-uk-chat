@@ -16,6 +16,13 @@ package:
   potentially breaking upstream release surfaces as a visible PR instead of
   an untested deploy.
 
+Each package keeps at most one open PR of each kind: once the PR for a newer
+release is open, older ones are closed with a link to it, and so is every PR
+that the pin on main has caught up with. Their branches stay, because an
+existing branch is what stops the sweep from opening the same bump again.
+Closing a PR also removes its preview and the preview's data, so a PR that
+ever started one is only listed, for a person to close.
+
 Version discovery reads PyPI's full `releases` map, never `info.version`,
 which only reports the newest release overall and would hide a same-minor
 patch behind a newer cross-minor release.
@@ -42,6 +49,7 @@ import urllib.request
 from packaging.version import InvalidVersion, Version
 
 REQ_PATH = "backend/requirements.txt"
+PREVIEW_WORKFLOW = "pr-beta-deploy.yml"
 PIN_RE = re.compile(
     r"^(?P<name>policyengine(?:-[a-z0-9-]+)?)"
     r"(?P<extras>\[[^\]]*\])?"
@@ -145,6 +153,117 @@ def branch_exists(branch: str) -> bool:
     return probe.returncode == 0
 
 
+def open_bumps(package: str) -> list[dict]:
+    """Open bump PRs for ``package`` that this workflow opened, oldest first."""
+    listing = run(
+        "gh", "pr", "list",
+        "--state", "open",
+        "--limit", "500",
+        "--json", "number,headRefName,isCrossRepository,author",
+        capture=True,
+    )
+    # A full match keeps policyengine apart from policyengine-observability.
+    branch = re.compile(rf"auto/bump-{re.escape(package)}-(\d+(?:\.\d+)*)")
+    found = []
+    for pr in json.loads(listing.stdout):
+        match = branch.fullmatch(pr["headRefName"])
+        if match is None or pr["isCrossRepository"] or not pr["author"].get("is_bot"):
+            continue
+        found.append(
+            {
+                "number": pr["number"],
+                "version": Version(match.group(1)),
+                "branch": pr["headRefName"],
+            }
+        )
+    return sorted(found, key=lambda pr: pr["number"])
+
+
+def close_reasons(current: Version, bumps: list[dict]) -> dict[int, str]:
+    """Map each overtaken PR number to the comment it is closed with.
+
+    Patch bumps and cross-minor bumps are compared among themselves, so a
+    major release doesn't close the patch that is waiting for CI.
+    """
+    next_minor = Version(f"{current.major}.{current.minor + 1}")
+    reasons = {}
+    for bump in bumps:
+        if bump["version"] <= current:
+            reasons[bump["number"]] = (
+                f"Closing this bump: `main` already pins {current}."
+            )
+            continue
+        same_kind = [
+            other
+            for other in bumps
+            if other["version"] > current
+            and (other["version"] >= next_minor) == (bump["version"] >= next_minor)
+        ]
+        newest = max(same_kind, key=lambda other: other["version"])
+        if newest["version"] > bump["version"]:
+            reasons[bump["number"]] = (
+                f"Closing this bump: #{newest['number']} proposes "
+                f"{newest['version']}, which overtakes {bump['version']}."
+            )
+    return reasons
+
+
+def has_added_work(number: int) -> bool:
+    """Whether anything was pushed to the PR after the bump commit."""
+    view = run("gh", "pr", "view", str(number), "--json", "commits", capture=True)
+    return len(json.loads(view.stdout)["commits"]) > 1
+
+
+def never_had_a_preview(branch: str) -> bool:
+    """Whether GitHub shows that no preview was ever started for this branch.
+
+    A run of the preview workflow that started nothing ends as skipped. Any
+    other run may have left data behind, even one that failed. So does a
+    missing answer count: no run on record, a list cut short or an error.
+    """
+    try:
+        listing = run(
+            "gh", "api", "--method", "GET",
+            f"repos/{{owner}}/{{repo}}/actions/workflows/{PREVIEW_WORKFLOW}/runs",
+            "-f", f"branch={branch}",
+            "-f", "per_page=100",
+            capture=True,
+        )
+        answer = json.loads(listing.stdout)
+        runs = answer["workflow_runs"]
+        return (
+            len(runs) > 0
+            and len(runs) == answer["total_count"]
+            and all(
+                item["head_branch"] == branch and item["conclusion"] == "skipped"
+                for item in runs
+            )
+        )
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        return False
+
+
+def close_overtaken(content: str, package: str) -> None:
+    match = parse_pin(content, package)
+    if match is None:
+        return
+    bumps = open_bumps(package)
+    branches = {bump["number"]: bump["branch"] for bump in bumps}
+    reasons = close_reasons(Version(match.group("version")), bumps)
+    for number, comment in reasons.items():
+        if has_added_work(number):
+            print(f"{package}: #{number} is overtaken but has added work; left open.")
+            continue
+        if not never_had_a_preview(branches[number]):
+            print(
+                f"{package}: #{number} is overtaken but may have a preview with "
+                "data of its own; left open."
+            )
+            continue
+        run("gh", "pr", "close", str(number), "--comment", comment)
+        print(f"{package}: closed #{number}")
+
+
 def open_pr(content: str, plan: dict) -> None:
     package, match, target = plan["package"], plan["match"], plan["target"]
     crosses_minor = plan["crosses_minor"]
@@ -237,6 +356,8 @@ def main() -> None:
             if dry_run:
                 continue
             open_pr(content, plan)
+        if not dry_run:
+            close_overtaken(content, name)
 
 
 if __name__ == "__main__":
